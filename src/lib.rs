@@ -2,85 +2,87 @@
 // docs.rs builds on nightly with `--cfg docsrs`. `doc_cfg` labels items gated
 // on a feature, such as the `mmap` API, with the feature they need.
 #![cfg_attr(docsrs, feature(doc_cfg))]
-//! # MaxMind DB Reader
+//! Read GeoIP2, GeoLite2, and custom MaxMind DB files.
 //!
-//! This library reads the MaxMind DB format, including the GeoIP2 and GeoLite2 databases.
+//! Open a [`Reader`] once and reuse it for each address. [`Reader::lookup()`]
+//! returns a [`LookupResult`] without decoding the record. You can read just
+//! one field or decode the record into a [`geoip2`] type or your own Serde type.
 //!
-//! ## Features
+//! # Look up a country code
 //!
-//! This crate provides several optional features for performance and functionality:
+//! ```
+//! use maxminddb::{path, Reader};
 //!
-//! - **`mmap`** (default: disabled): Enable memory-mapped file access for
-//!   better performance in long-running applications
-//! - **`unsafe-str-decode`** (default: disabled): Skip UTF-8 validation
-//!   when deserializing trusted database strings into Rust `str` or `String`
-//!   values. Cross-runtime format adapters should prefer
-//!   [`deserialize_any_with_raw_strings()`] and validate while constructing
-//!   the target runtime's string type.
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let file = "test-data/test-data/GeoIP2-City-Test.mmdb";
+//! # /*
+//! let file = "GeoLite2-City.mmdb";
+//! # */
+//! let reader = Reader::open_readfile(file)?;
+//! let result = reader.lookup("89.160.20.128".parse()?)?;
+//! let code: Option<&str> = result.decode_path(&path!["country", "iso_code"])?;
+//! println!("{}", code.unwrap_or("Unknown"));
+//! # assert_eq!(code, Some("SE"));
+//! # Ok(())
+//! # }
+//! ```
 //!
-//! ## Database Compatibility
+//! The country code borrows from the database. If the address has no record
+//! or the record has no country code, [`LookupResult::decode_path()`] returns
+//! `Ok(None)`. Use [`LookupResult::has_data()`] to tell these cases apart.
 //!
-//! This library supports all MaxMind DB format databases:
-//! - **GeoIP2** databases (City, Country, Enterprise, ISP, etc.)
-//! - **GeoLite2** databases (free versions)
-//! - Custom MaxMind DB format databases
+//! # Read a City record
 //!
-//! ## Thread Safety
+//! ```
+//! use maxminddb::{geoip2, Reader};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let file = "test-data/test-data/GeoIP2-City-Test.mmdb";
+//! # /*
+//! let file = "GeoLite2-City.mmdb";
+//! # */
+//! let reader = Reader::open_readfile(file)?;
+//! let result = reader.lookup("89.160.20.128".parse()?)?;
+//! if let Some(city) = result.decode::<geoip2::City>()? {
+//!     println!("City: {}", city.city.names.english.unwrap_or("Unknown"));
+//!     println!("Country: {}", city.country.iso_code.unwrap_or("Unknown"));
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For a range of addresses, use [`Reader::within()`]. To visit the whole
+//! database, use [`Reader::networks()`]. Both iterators yield a
+//! [`Result`] with either a [`LookupResult`] or a [`MaxMindDbError`].
+//!
+//! # Sharing a reader
 //!
 //! `Reader<S>` is `Send` when `S` is `Send`, and `Sync` when `S` is `Sync`.
-//! `Reader<Vec<u8>>`, returned by [`Reader::open_readfile`], implements both:
+//! You can share the reader returned by [`Reader::open_readfile()`] across
+//! threads.
 //!
 //! ```
 //! fn assert_send_sync<T: Send + Sync>() {}
 //! assert_send_sync::<maxminddb::Reader<Vec<u8>>>();
 //! ```
 //!
-//! Custom sources passed to [`Reader::from_source`] determine these traits.
-//! For example, a source of type `std::rc::Rc<[u8]>` makes the reader neither
-//! `Send` nor `Sync`.
+//! For a custom source, the traits depend on the type you pass to
+//! [`Reader::from_source()`]. For example, `Reader<std::rc::Rc<[u8]>>`
+//! implements neither trait.
 //!
-//! ## Quick Start
+//! # Optional features
 //!
-//! ```rust
-//! use maxminddb::{Reader, geoip2};
-//! use std::net::IpAddr;
+//! Both features are off by default.
 //!
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Open database file
-//! #   let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
-//! #   /*
-//!     let reader = Reader::open_readfile("/path/to/GeoIP2-City.mmdb")?;
-//! #   */
+//! - `mmap` adds `Reader::open_mmap()` for memory-mapped files. The file must
+//!   stay unchanged while the reader exists.
+//! - `unsafe-str-decode` skips UTF-8 checks when decoding strings into Rust
+//!   `str` or `String` values. Only enable it for trusted databases with
+//!   valid UTF-8. Invalid strings can cause undefined behavior, even when
+//!   opening a database to read its metadata.
 //!
-//!     // Look up an IP address
-//!     let ip: IpAddr = "89.160.20.128".parse()?;
-//!     let result = reader.lookup(ip)?;
-//!
-//!     if let Some(city) = result.decode::<geoip2::City>()? {
-//!         // Access nested structs directly - no Option unwrapping needed
-//!         println!("Country: {}", city.country.iso_code.unwrap_or("Unknown"));
-//!     }
-//!
-//!     Ok(())
-//! }
-//! ```
-//!
-//! ## Selective Field Access
-//!
-//! Use `decode_path` to extract specific fields without deserializing the entire record:
-//!
-//! ```rust
-//! use maxminddb::{path, Reader};
-//! use std::net::IpAddr;
-//!
-//! let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-//! let ip: IpAddr = "89.160.20.128".parse().unwrap();
-//!
-//! let result = reader.lookup(ip).unwrap();
-//! let country_code: Option<String> = result.decode_path(&path!["country", "iso_code"]).unwrap();
-//!
-//! println!("Country: {:?}", country_code);
-//! ```
+//! For language bindings that validate strings during conversion, see
+//! [`deserialize_any_with_raw_strings()`].
 
 mod decoder;
 mod error;
