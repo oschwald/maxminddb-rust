@@ -1,7 +1,29 @@
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+
+pub(crate) type FuzzMap = HashMap<String, FuzzValue>;
+
+// The IP test databases contain {"ip": "..."}. Read the same record as a
+// struct with a unit variant and as a map with a newtype variant.
+#[derive(Deserialize)]
+pub(crate) struct FuzzRecord {
+    #[serde(rename = "ip")]
+    _ip: Option<FuzzEnum>,
+    #[serde(rename = "names", alias = "map")]
+    _names: Option<FuzzMap>,
+}
+
+#[derive(Deserialize)]
+pub(crate) enum FuzzEnum {
+    Unit,
+    #[serde(rename = "ip")]
+    Ip(FuzzValue),
+    #[serde(other)]
+    Other,
+}
 
 pub(crate) struct FuzzValue;
 
@@ -75,7 +97,16 @@ impl<'de> Visitor<'de> for FuzzValueVisitor {
     where
         A: MapAccess<'de>,
     {
-        while map.next_key::<FuzzIdentifier>()?.is_some() {
+        // Exercise all three key visitors in one pass through the map.
+        for index in 0.. {
+            let has_key = match index % 3 {
+                0 => map.next_key::<FuzzIdentifier>()?.is_some(),
+                1 => map.next_key::<String>()?.is_some(),
+                _ => map.next_key::<FuzzValue>()?.is_some(),
+            };
+            if !has_key {
+                break;
+            }
             map.next_value::<FuzzValue>()?;
         }
         Ok(FuzzValue)
