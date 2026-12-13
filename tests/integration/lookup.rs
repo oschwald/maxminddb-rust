@@ -158,6 +158,26 @@ fn test_lookup_network() {
 }
 
 #[test]
+fn test_search_tree_deeper_than_address() {
+    // This branch ends on a nonzero internal node without forming a cycle.
+    let reader = Reader::open_readfile(
+        "test-data/bad-data/libmaxminddb/libmaxminddb-search-tree-deeper-than-address.mmdb",
+    )
+    .unwrap();
+    assert!(matches!(
+        reader.lookup("0.0.0.0".parse().unwrap()),
+        Err(MaxMindDbError::InvalidDatabase { .. })
+    ));
+
+    let mut networks = reader.networks(Default::default()).unwrap();
+    assert!(matches!(
+        networks.next(),
+        Some(Err(MaxMindDbError::InvalidDatabase { .. }))
+    ));
+    assert!(networks.next().is_none());
+}
+
+#[test]
 fn test_lookup_networks_across_databases() {
     use std::collections::HashMap;
 
