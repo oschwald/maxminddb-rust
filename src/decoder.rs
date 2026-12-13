@@ -1415,33 +1415,31 @@ pub(crate) type DecoderError = Box<MaxMindDbError>;
 
 pub type DecodeResult<T> = Result<T, DecoderError>;
 
-/// Deserializes any MaxMind DB value while exposing strings as raw bytes.
+/// Exposes a MaxMind DB string as borrowed bytes without checking UTF-8.
 ///
-/// This helper is intended for format adapters that validate strings while
-/// converting them to another runtime's native string type. MMDB string values
-/// are delivered to [`Visitor::visit_newtype_struct`], which the adapter's
-/// visitor must implement. Its nested deserializer answers every
-/// `deserialize_*` call with [`Visitor::visit_borrowed_bytes`]; calling
-/// [`Deserializer::deserialize_bytes`] is the conventional choice. Genuine
-/// MMDB byte values continue to be delivered directly to
-/// [`Visitor::visit_borrowed_bytes`], so callers can distinguish the two
-/// types. Values decoded through this helper share the operation's expansion
-/// budget.
+/// Use this in a language binding that validates UTF-8 while constructing
+/// a string in another runtime. The adapter must reject invalid sequences
+/// if the target runtime would silently replace them. This helper never
+/// constructs a Rust `str` from unvalidated bytes.
 ///
-/// Callers decoding nested maps or arrays should invoke this helper again from
-/// the [`DeserializeSeed`] used for each nested value. Map keys can be read as
-/// unvalidated bytes with [`Deserializer::deserialize_identifier`]. Raw-string
-/// mode applies only to the value for which this helper is invoked. Nested
-/// values decoded without re-invoking it silently use normal string decoding,
-/// including the `unsafe-str-decode` behavior when that feature is enabled.
-/// Pointers are followed transparently and preserve the selected mode.
+/// # Distinguishing strings from byte strings
 ///
-/// This function has its special effect only with this crate's deserializer;
-/// other Serde deserializers may treat the request as an ordinary newtype
-/// struct. The adapter is responsible for ensuring strict UTF-8 validation if
-/// malformed database strings must remain errors, as some runtimes replace
-/// invalid sequences instead. Unlike the `unsafe-str-decode` feature, this
-/// function itself never constructs an unvalidated Rust `str`.
+/// For a string, implement [`Visitor::visit_newtype_struct`] and call
+/// [`Deserializer::deserialize_bytes`] on the nested deserializer. It calls
+/// [`Visitor::visit_borrowed_bytes`] for any `deserialize_*` method.
+/// For a MaxMind DB bytes value, the outer visitor receives
+/// [`Visitor::visit_borrowed_bytes`] directly.
+///
+/// # Nested values
+///
+/// Call this helper again from the [`DeserializeSeed`] for each map value
+/// or array element. Otherwise, nested strings use the usual Rust string
+/// decoder, including `unsafe-str-decode` if enabled. To read map keys as
+/// unvalidated bytes, use [`Deserializer::deserialize_identifier`].
+///
+/// Pointers preserve the selected mode. All values share the limits of
+/// the enclosing [`crate::LookupResult::decode()`] operation. Other Serde
+/// deserializers may treat the request as an ordinary newtype struct.
 pub fn deserialize_any_with_raw_strings<'de, D, V>(
     deserializer: D,
     visitor: V,
