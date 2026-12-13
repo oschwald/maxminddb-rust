@@ -63,18 +63,20 @@ impl LookupIndex {
     }
 }
 
-/// A reader for the MaxMind DB format. The lifetime `'data` is tied to the
-/// lifetime of the underlying buffer holding the contents of the database file.
+/// An open MaxMind DB database.
 ///
-/// The `Reader` supports both file-based and memory-mapped access to MaxMind
-/// DB files, including GeoIP2 and GeoLite2 databases.
+/// Use [`open_readfile()`](Self::open_readfile) to read a file, or
+/// [`from_source()`](Self::from_source) for a buffer you already have.
+/// The `mmap` feature also provides `Reader::open_mmap()`.
 ///
-/// # Features
+/// The reader holds the source `S` and builds a prefix index when it opens
+/// the database. The index uses 1,280 bytes to skip up to eight tree levels
+/// for IPv4 and 80 bytes to skip up to four for IPv6. Reuse the reader
+/// across lookups. Results and borrowed fields can live as long as the
+/// reader.
 ///
-/// - **`mmap`**: Enable memory-mapped file access for better performance
-/// - **`unsafe-str-decode`**: Skip UTF-8 validation when deserializing trusted
-///   database strings into Rust `str` or `String` values. Cross-runtime format
-///   adapters should prefer [`crate::deserialize_any_with_raw_strings()`].
+/// Opening a database checks the metadata and layout. Call
+/// [`verify()`](Self::verify) to check the tree and the records it references.
 pub struct Reader<S: AsRef<[u8]>> {
     pub(crate) buf: S,
     /// Database metadata.
@@ -112,13 +114,12 @@ impl<S: AsRef<[u8]>> std::fmt::Debug for Reader<S> {
 
 #[cfg(feature = "mmap")]
 impl Reader<Mmap> {
-    /// Open a MaxMind DB database file by memory mapping it.
+    /// Opens a read-only memory mapping of the database file.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the database file is not modified or
-    /// truncated while the `Reader` exists. Modifying or truncating the
-    /// file while it is memory-mapped will result in undefined behavior.
+    /// You must ensure that no process modifies or truncates the file while
+    /// the reader exists. Either operation can cause undefined behavior.
     ///
     /// # Example
     ///
@@ -141,7 +142,10 @@ impl Reader<Mmap> {
 }
 
 impl Reader<Vec<u8>> {
-    /// Open a MaxMind DB database file by loading it into memory.
+    /// Reads the entire database file into memory.
+    ///
+    /// The reader owns the bytes. You can close, replace, or remove the file
+    /// after this call returns.
     ///
     /// # Example
     ///
@@ -156,16 +160,18 @@ impl Reader<Vec<u8>> {
 }
 
 impl<'de, S: AsRef<[u8]>> Reader<S> {
-    /// Open a MaxMind DB database from anything that implements AsRef<[u8]>.
+    /// Opens a database from a source that implements `AsRef<[u8]>`.
     ///
-    /// A small immutable prefix index is built automatically. Its tables use
-    /// 1,280 bytes for IPv4 and 80 bytes for IPv6. Decoding stays lazy, and
-    /// the reader can still be shared across threads.
+    /// Pass an owned buffer such as a `Vec<u8>` or borrow a slice with
+    /// `Reader::from_source(&buf[..])`. The reader keeps the source without
+    /// copying the database. You can share the reader between threads if
+    /// the source implements `Sync`.
     ///
-    /// The source's `as_ref()` should return the same bytes on every call. If
-    /// it later returns a slice that no longer covers the whole data section,
-    /// decoding a record returns an `InvalidDatabase` error, and other
-    /// operations on a shorter slice, such as lookups, may panic.
+    /// A custom source must return the same bytes on every call to
+    /// `as_ref()`. If a later slice no longer covers the data section,
+    /// decoding a record returns [`MaxMindDbError::InvalidDatabase`].
+    /// Other operations, including tree traversal, may panic on a shorter
+    /// slice.
     ///
     /// # Example
     ///
@@ -231,68 +237,55 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         Ok(reader)
     }
 
-    /// Returns database metadata.
-    ///
-    /// Metadata is validated when the reader is created and exposed by
-    /// reference so it cannot be mutated independently of cached reader state.
+    /// Returns the metadata the reader checked when opening the database.
     #[inline]
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }
 
-    /// Lookup an IP address in the database.
+    /// Looks up an IP address without decoding the record.
     ///
-    /// Returns a [`LookupResult`] that can be used to:
-    /// - Check if data exists with [`has_data()`](LookupResult::has_data)
-    /// - Get the network containing the IP with [`network()`](LookupResult::network)
-    /// - Decode the full record with [`decode()`](LookupResult::decode)
-    /// - Decode a specific path with [`decode_path()`](LookupResult::decode_path)
+    /// A miss is a successful lookup. [`LookupResult::has_data()`] returns
+    /// `false`, and [`LookupResult::network()`] gives the range with no data.
+    /// For a match, use [`LookupResult::decode()`] to read a record or
+    /// [`LookupResult::decode_path()`] to read a field.
     ///
     /// # Errors
     ///
     /// Returns [`MaxMindDbError::InvalidInput`] for an IPv6 address in an
     /// IPv4-only database. Returns [`MaxMindDbError::InvalidDatabase`] if the
-    /// search tree is corrupt, for example if it contains a cycle, or if the
-    /// record points outside the data section.
+    /// lookup uses all address bits without reaching a leaf or if the record
+    /// points outside the data section.
     ///
     /// # Examples
     ///
-    /// Basic city lookup:
+    /// Read the English city name if the record includes one.
+    ///
     /// ```
-    /// # use maxminddb::geoip2;
-    /// # use std::net::IpAddr;
-    /// # fn main() -> Result<(), maxminddb::MaxMindDbError> {
-    /// let reader = maxminddb::Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// use maxminddb::{geoip2, Reader};
     ///
-    /// let ip: IpAddr = "89.160.20.128".parse().unwrap();
-    /// let result = reader.lookup(ip)?;
-    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let result = reader.lookup("89.160.20.128".parse()?)?;
     /// if let Some(city) = result.decode::<geoip2::City>()? {
-    ///     // Access nested structs directly - no Option unwrapping needed
     ///     if let Some(name) = city.city.names.english {
-    ///         println!("City: {}", name);
+    ///         println!("{name}");
     ///     }
-    /// } else {
-    ///     println!("No data found for IP {}", ip);
     /// }
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// Selective field access:
+    /// You can also borrow a single field from the database.
+    ///
     /// ```
-    /// # use maxminddb::{path, Reader};
-    /// # use std::net::IpAddr;
-    /// # fn main() -> Result<(), maxminddb::MaxMindDbError> {
-    /// let reader = Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb")?;
-    /// let ip: IpAddr = "89.160.20.128".parse().unwrap();
+    /// use maxminddb::{path, Reader};
     ///
-    /// let result = reader.lookup(ip)?;
-    /// let country_code: Option<String> = result.decode_path(&path!["country", "iso_code"])?;
-    ///
-    /// println!("Country: {:?}", country_code);
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let result = reader.lookup("89.160.20.128".parse()?)?;
+    /// let country: Option<&str> = result.decode_path(&path!["country", "iso_code"])?;
+    /// assert_eq!(country, Some("SE"));
     /// # Ok(())
     /// # }
     /// ```
@@ -743,35 +736,33 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         Ok(resolved)
     }
 
-    /// Performs comprehensive validation of the MaxMind DB file.
+    /// Checks the database structure and the records reachable from the tree.
     ///
-    /// This method validates:
-    /// - Metadata section: format versions, required fields, and value constraints,
-    ///   plus the same value checks as the data section
-    /// - Search tree: traverses all networks to verify tree structure integrity
-    /// - Data section separator: validates the 16-byte separator between tree and data
-    /// - Data section: verifies all data records referenced by the search tree,
-    ///   including that no pointer points to another pointer and that every
-    ///   map key is a string, inline or behind one pointer
+    /// Use this after downloading or generating a database. Opening a reader
+    /// does not run this check. Verification walks the tree and keeps track
+    /// of distinct record offsets and pointer targets. On large databases this
+    /// can take time and memory.
     ///
-    /// The verifier is stricter than the MaxMind DB specification and may return
-    /// errors on some databases that are still readable by normal operations.
-    /// This method is useful for:
-    /// - Validating database files after download or generation
-    /// - Debugging database corruption issues
-    /// - Ensuring database integrity in critical applications
+    /// The reader checks the metadata, the search tree, the 16 zero bytes
+    /// between the tree and the data section, and the records the tree
+    /// references. In both metadata and records, map keys must be UTF-8
+    /// strings, inline or behind one pointer. A pointer cannot target another
+    /// pointer.
     ///
-    /// Note: Verification traverses the entire database and retains visited data
-    /// offsets for the duration of the call. It may be slow and use memory
-    /// proportional to the number of distinct referenced values on large files.
-    /// Verification validates each shared target once. For each metadata or
-    /// data section, it permits up to eight times the section's byte length in
-    /// work units: one per visited value and one per string byte validated.
-    /// Exceeding this allowance returns [`MaxMindDbError::ResourceLimit`],
-    /// bounding repeated scans of overlapping payloads. Later deserialization
-    /// independently applies the per-operation container and payload limits
-    /// documented on [`crate::LookupResult::decode()`]. The method is
-    /// thread-safe and can be called on an active Reader.
+    /// # Limits and errors
+    ///
+    /// - Verification allows 128 levels of nesting. Each map, array, and
+    ///   pointer counts as one level, even when the target was checked
+    ///   earlier. Deeper values return [`MaxMindDbError::InvalidDatabase`].
+    /// - For each of the metadata and data sections, the work limit is eight
+    ///   times the section length in bytes. Each visited value and each
+    ///   string byte checked costs one unit. Exceeding this limit returns
+    ///   [`MaxMindDbError::ResourceLimit`].
+    ///
+    /// Verification and [`LookupResult::decode()`] have different limits.
+    /// A record can fit the 512-level decode limit and fail verification.
+    /// Conversely, a verified record can still exceed the decoder's limits
+    /// when it expands shared values or fail to match your Rust type.
     ///
     /// # Example
     ///
