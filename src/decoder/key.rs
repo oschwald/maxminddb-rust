@@ -7,6 +7,7 @@ use serde::de::{DeserializeSeed, Deserializer, Visitor};
 pub(super) enum KeyKind {
     Typed,
     Dynamic,
+    Variant,
 }
 
 impl<'de> Decoder<'de> {

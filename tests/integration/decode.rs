@@ -280,12 +280,21 @@ fn test_enum_deserialization() {
 #[test]
 fn map_keys_must_be_strings() {
     #[derive(Deserialize, Debug)]
+    enum Kind {
+        Other,
+        #[serde(rename = "ip")]
+        Ip,
+    }
+
+    #[derive(Deserialize, Debug)]
     struct Fields {
         _first: Option<String>,
         #[serde(rename = "ip")]
         _ip: Option<String>,
     }
 
+    // Serde accepts both the index 1 and the bytes b"ip" as the second
+    // field of Fields or the second variant of Kind.
     for (file, kind, offset) in [
         ("libmaxminddb-non-string-map-key.mmdb", 5, 24),
         ("libmaxminddb-non-string-pointer-map-key.mmdb", 5, 25),
@@ -295,6 +304,7 @@ fn map_keys_must_be_strings() {
             Reader::open_readfile(format!("test-data/bad-data/libmaxminddb/{file}")).unwrap();
         let lookup = reader.lookup("1.1.1.1".parse().unwrap()).unwrap();
         for err in [
+            lookup.decode::<Kind>().unwrap_err(),
             lookup.decode::<Fields>().unwrap_err(),
             lookup.decode::<serde_json::Value>().unwrap_err(),
             lookup

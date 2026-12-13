@@ -892,7 +892,12 @@ impl<'de> Decoder<'de> {
         } else {
             self.count_payload(size)?;
         }
-        self.read_string_bytes(size)
+        let bytes = self.read_string_bytes(size)?;
+        // A catch-all variant must not hide a malformed name.
+        if kind == KeyKind::Variant && !is_ascii(bytes) && std::str::from_utf8(bytes).is_err() {
+            return Err(self.invalid_db_error("invalid UTF-8 in enum name"));
+        }
+        Ok(bytes)
     }
 
     // Use the general header parser as the reference for key decoding.
@@ -1598,29 +1603,38 @@ impl<'de: 'a, 'a> de::Deserializer<'de> for &'a mut Decoder<'de> {
         V: Visitor<'de>,
     {
         self.activate_budget();
-        // MMDB has no enum type. Accept the externally tagged forms that the
-        // format can express: a map with a single entry maps a variant name
-        // to its payload, and any other value names a unit variant. The
-        // variant visitor decides which other values it accepts, such as a
-        // string name or an integer index.
-        let (_, type_num) = self.peek_type()?;
-        match type_num {
-            TYPE_MAP => {
-                self.decode_direct(TYPE_MAP, "map", |de, size| {
-                    if size != 1 {
-                        return Err(de.decode_error(&format!(
-                            "expected a single-entry map for an enum variant, got a map with {size} entries"
-                        )));
-                    }
-                    de.reserve_container_values(size, TYPE_MAP)?;
-                    de.enter_nested()?;
-                    let res = visitor.visit_enum(MapVariantAccess { de });
-                    de.exit_nested();
-                    res
-                })
-            }
-            _ => visitor.visit_enum(UnitVariantAccess { de: self }),
+        // Only a single-entry map can carry a payload. An inline string
+        // names a unit variant, so let the seed read its length once.
+        // For other encodings, peek through any pointer to check for a map.
+        let inline_string = self.current_ptr < self.limit
+            && usize::from(self.buf[self.current_ptr] >> 5) == TYPE_STRING;
+        let kind = if inline_string {
+            TYPE_STRING
+        } else {
+            self.peek_type()?.1
+        };
+        if kind == TYPE_BYTES {
+            return Err(self.decode_error("expected a string or an index for a unit variant"));
         }
+        if kind != TYPE_MAP {
+            return visitor.visit_enum(UnitVariantAccess {
+                de: self,
+                is_name: kind == TYPE_STRING,
+            });
+        }
+
+        self.decode_direct(TYPE_MAP, "map", |de, size| {
+            if size != 1 {
+                return Err(de.decode_error(&format!(
+                    "expected a single-entry map for an enum variant, got a map with {size} entries"
+                )));
+            }
+            de.reserve_container_values(size, TYPE_MAP)?;
+            de.enter_nested()?;
+            let res = visitor.visit_enum(MapVariantAccess { de });
+            de.exit_nested();
+            res
+        })
     }
 
     fn deserialize_identifier<V>(self, visitor: V) -> DecodeResult<V::Value>
@@ -1769,6 +1783,7 @@ impl<'de, const BUDGETED: bool> MapAccess<'de> for MapAccessor<'_, 'de, BUDGETED
 /// Only unit variants can be encoded this way; there is no payload to read.
 struct UnitVariantAccess<'a, 'de: 'a> {
     de: &'a mut Decoder<'de>,
+    is_name: bool,
 }
 
 impl<'de> de::EnumAccess<'de> for UnitVariantAccess<'_, 'de> {
@@ -1779,7 +1794,11 @@ impl<'de> de::EnumAccess<'de> for UnitVariantAccess<'_, 'de> {
     where
         V: DeserializeSeed<'de>,
     {
-        let variant = seed.deserialize(&mut *self.de)?;
+        let variant = if self.is_name {
+            self.de.deserialize_key(KeyKind::Variant, seed)?
+        } else {
+            seed.deserialize(&mut *self.de)?
+        };
         Ok((variant, self))
     }
 }
@@ -1842,7 +1861,7 @@ impl<'de> de::EnumAccess<'de> for MapVariantAccess<'_, 'de> {
     where
         V: DeserializeSeed<'de>,
     {
-        let variant = seed.deserialize(&mut *self.de)?;
+        let variant = self.de.deserialize_key(KeyKind::Variant, seed)?;
         Ok((variant, self))
     }
 }
@@ -3793,6 +3812,70 @@ mod tests {
     }
 
     #[test]
+    fn enum_names_support_identifier_and_string_seeds() {
+        struct Name<K>(K);
+
+        impl<'de, K: DeserializeSeed<'de>> Visitor<'de> for Name<K> {
+            type Value = K::Value;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an enum variant")
+            }
+
+            fn visit_enum<A: serde::de::EnumAccess<'de>>(
+                self,
+                access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let (name, variant) = access.variant_seed(self.0)?;
+                serde::de::VariantAccess::unit_variant(variant)?;
+                Ok(name)
+            }
+        }
+
+        for buf in [&b"\x41U"[..], b"\xe1\x41U\xa1\x01"] {
+            let mut decoder = Decoder::new(buf, 0);
+            let name = decoder
+                .deserialize_enum("Kind", &["U"], Name(RawIdentifierSeed))
+                .unwrap();
+            assert_eq!(name, b"U");
+            assert_eq!(decoder.offset(), buf.len());
+
+            let mut decoder = Decoder::new(buf, 0);
+            let name = decoder
+                .deserialize_enum("Kind", &["U"], Name(std::marker::PhantomData::<&str>))
+                .unwrap();
+            assert_eq!(name, "U");
+            assert_eq!(decoder.offset(), buf.len());
+        }
+    }
+
+    #[test]
+    fn enum_at_end_of_input_returns_an_error() {
+        let err = decode_enum_at::<DataEnum>(&[], 0).unwrap_err();
+        assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
+
+        let err = decode_enum_at::<EnumField>(b"\xe1\x41e", 0).unwrap_err();
+        assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
+    }
+
+    #[test]
+    fn enum_unit_variant_checks_extended_string_bounds() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        enum Kind {
+            #[serde(rename = "abcdefghijklmnopqrstuvwxyz123")]
+            Long,
+        }
+
+        let buf = b"\x5d\x00abcdefghijklmnopqrstuvwxyz123";
+        for limit in [0, 1, buf.len() - 1] {
+            let mut decoder = Decoder::new_with_limit(buf, 0, limit);
+            let err = Kind::deserialize(&mut decoder).unwrap_err();
+            assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
+        }
+        assert_eq!(decode_enum_at::<Kind>(buf, 0).unwrap(), Kind::Long);
+    }
+
+    #[test]
     fn enum_data_variants_decode_from_single_entry_map() {
         // {"N": 5}
         let buf = [0xe1, 0x41, b'N', 0xc1, 0x05];
@@ -3827,6 +3910,10 @@ mod tests {
 
     #[test]
     fn enum_variants_follow_pointers_and_restore_continuation() {
+        // A pointer to the variant name, followed by the inline payload.
+        let buf = [0x41, b'N', 0xe1, 0x20, 0, 0xc1, 5];
+        assert_eq!(decode_enum_at::<DataEnum>(&buf, 2).unwrap(), DataEnum::N(5));
+
         // Offset 0: {"N": 5}. Offset 5: "U".
         let mut buf = vec![0xe1, 0x41, b'N', 0xc1, 0x05, 0x41, b'U'];
         let start = buf.len();
@@ -3870,9 +3957,42 @@ mod tests {
 
     #[test]
     fn enum_unit_variant_decodes_from_index() {
-        // uint16 3, the index of `U`.
-        let buf = [0xa1, 0x03];
-        assert_eq!(decode_enum_at::<DataEnum>(&buf, 0).unwrap(), DataEnum::U);
+        // The index of `U` encoded as uint16, uint32, and uint64.
+        for buf in [&[0xa1, 3][..], &[0xc1, 3], &[1, 2, 3]] {
+            assert_eq!(decode_enum_at::<DataEnum>(buf, 0).unwrap(), DataEnum::U);
+        }
+
+        // Serde's derive rejects int32 and uint128 indices.
+        for buf in [[1, 1, 3], [1, 3, 3]] {
+            let err = decode_enum_at::<DataEnum>(&buf, 0).unwrap_err();
+            assert!(matches!(*err, MaxMindDbError::Decoding { .. }));
+        }
+    }
+
+    #[test]
+    fn enum_names_must_be_utf8_strings() {
+        #[derive(Debug, Deserialize)]
+        enum Kind {
+            U,
+            #[serde(other)]
+            Unknown,
+        }
+
+        for start in [0, 2] {
+            // The same value inline and through a pointer.
+            let err = decode_enum_at::<Kind>(b"\x81U\x20\x00", start).unwrap_err();
+            assert!(matches!(*err, MaxMindDbError::Decoding { .. }));
+            let err = decode_enum_at::<Kind>(b"\x41\xff\x20\x00", start).unwrap_err();
+            assert!(matches!(
+                *err,
+                MaxMindDbError::InvalidDatabase {
+                    offset: Some(2),
+                    ..
+                }
+            ));
+            let unknown = decode_enum_at::<Kind>(b"\x41Z\x20\x00", start).unwrap();
+            assert!(matches!(unknown, Kind::Unknown));
+        }
     }
 
     #[test]
@@ -3882,6 +4002,19 @@ mod tests {
             A,
             #[serde(other)]
             Unknown,
+        }
+
+        // A catch-all may accept unknown names, but the key must be UTF-8.
+        let buf = [0xe1, 0x41, 0xff, 0xa1, 1, 0xe1, 0x20, 1, 0xa1, 1];
+        for start in [0, 5] {
+            let err = decode_enum_at::<Kind>(&buf, start).unwrap_err();
+            assert!(matches!(
+                *err,
+                MaxMindDbError::InvalidDatabase {
+                    offset: Some(3),
+                    ..
+                }
+            ));
         }
 
         // [{"Z": [1, {"x": 2}]}, "A"]: an unknown data variant from a newer
