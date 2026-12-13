@@ -46,7 +46,7 @@ IPv4 representation.</p>
 offset can be used to deduplicate decoding or cache results.</p>
 <p>Returns <code>None</code> if the IP was not found.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="method.decode" class="method"><a class="src rightside" href="../src/maxminddb/result.rs.html#279-291">Source</a><h4 class="code-header">pub fn <a href="#method.decode" class="fn">decode</a>&lt;T&gt;(&amp;self) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="enum" href="https://doc.rust-lang.org/1.100.1/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;T&gt;, <a class="enum" href="enum.MaxMindDbError.html" title="enum maxminddb::MaxMindDbError">MaxMindDbError</a>&gt;<div class="where">where
-    T: <a class="trait" href="https://docs.rs/serde_core/1.0.229/serde_core/de/trait.Deserialize.html" title="trait serde_core::de::Deserialize">Deserialize</a>&lt;'a&gt;,</div></h4></section></summary><div class="docblock"><p>Decodes the full record into the specified type.</p>
+    T: <a class="trait" href="https://docs.rs/serde_core/1.0.230/serde_core/de/trait.Deserialize.html" title="trait serde_core::de::Deserialize">Deserialize</a>&lt;'a&gt;,</div></h4></section></summary><div class="docblock"><p>Decodes the full record into the specified type.</p>
 <p>Returns:</p>
 <ul>
 <li><code>Ok(Some(T))</code> if found and successfully decoded</li>
@@ -79,7 +79,7 @@ or enum variant names do not count. Decoding into a newtype enum
 variant adds one level of its own. The decoder reports deeper data as
 <a href="enum.MaxMindDbError.html#variant.InvalidDatabase" title="variant maxminddb::MaxMindDbError::InvalidDatabase"><code>MaxMindDbError::InvalidDatabase</code></a>, though a <code>Deserialize</code> impl that
 catches errors, such as an untagged enum, may replace that error.
-Values skipped as unknown fields or <a href="https://docs.rs/serde_core/1.0.229/serde_core/de/ignored_any/struct.IgnoredAny.html" title="struct serde_core::de::ignored_any::IgnoredAny"><code>serde::de::IgnoredAny</code></a> have a
+Values skipped as unknown fields or <a href="https://docs.rs/serde_core/1.0.230/serde_core/de/ignored_any/struct.IgnoredAny.html" title="struct serde_core::de::ignored_any::IgnoredAny"><code>serde::de::IgnoredAny</code></a> have a
 separate limit of 128 levels, counted from where skipping starts.</p>
 <p>Decoding recurses once per level, so the stack it needs grows with
 nesting and with the target type’s own <code>Deserialize</code> frames. In Cargo’s
@@ -120,7 +120,7 @@ remain responsible for bounding their own traversal over untrusted data.</p>
     &amp;self,
     path: &amp;[<a class="enum" href="enum.PathElement.html" title="enum maxminddb::PathElement">PathElement</a>&lt;'_&gt;],
 ) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="enum" href="https://doc.rust-lang.org/1.100.1/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;T&gt;, <a class="enum" href="enum.MaxMindDbError.html" title="enum maxminddb::MaxMindDbError">MaxMindDbError</a>&gt;<div class="where">where
-    T: <a class="trait" href="https://docs.rs/serde_core/1.0.229/serde_core/de/trait.Deserialize.html" title="trait serde_core::de::Deserialize">Deserialize</a>&lt;'a&gt;,</div></h4></section></summary><div class="docblock"><p>Decodes a value at a specific path within the record.</p>
+    T: <a class="trait" href="https://docs.rs/serde_core/1.0.230/serde_core/de/trait.Deserialize.html" title="trait serde_core::de::Deserialize">Deserialize</a>&lt;'a&gt;,</div></h4></section></summary><div class="docblock"><p>Decodes a value at a specific path within the record.</p>
 <p>Returns:</p>
 <ul>
 <li><code>Ok(Some(T))</code> if the path exists and was successfully decoded</li>
