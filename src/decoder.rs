@@ -724,9 +724,17 @@ impl<'de> Decoder<'de> {
     #[cfg_attr(debug_assertions, inline)]
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn decode_pointer(&mut self, size: usize) -> usize {
-        let pointer_size = ((size >> 3) & 0x3) + 1;
+        // The five control bits are SSVVV. For a one-byte pointer, SS is
+        // zero and VVV holds the high three bits of the target offset.
+        debug_assert!(size < 32);
+        let pointer_size = (size >> 3) + 1;
         let p = self.current_ptr;
         let limit = self.limit;
+        if pointer_size == 1 && p < limit {
+            self.current_ptr = p + 1;
+            return (size << 8) | usize::from(self.buf[p]);
+        }
+
         let new_offset = match p.checked_add(pointer_size) {
             Some(offset) if offset <= limit => offset,
             _ => {
@@ -740,7 +748,6 @@ impl<'de> Decoder<'de> {
         self.current_ptr = new_offset;
 
         match pointer_size {
-            1 => ((size & 0x7) << 8) | usize::from(pointer_bytes[0]),
             2 => {
                 (((size & 0x7) << 16)
                     | (usize::from(pointer_bytes[0]) << 8)
