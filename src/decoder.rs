@@ -4303,6 +4303,33 @@ mod tests {
     }
 
     #[test]
+    fn verification_keeps_the_deepest_sibling() {
+        let mut buf = vec![0x41, b'x'];
+        let shared = buf.len();
+        // The first child reaches level three. The pointer to "x" reaches two.
+        buf.extend_from_slice(&[0x02, 0x04]);
+        buf.extend(nested_arrays(2));
+        append_pointer(&mut buf, 0);
+
+        let root = buf.len();
+        buf.extend([0x01, 0x04].repeat(125));
+        append_pointer(&mut buf, shared);
+
+        // Check both a fresh and a cached pointer to "x". Skipping the first
+        // array reduces the depth from 129 to the verification limit of 128.
+        for roots in [&[shared][..], &[0, shared]] {
+            let mut state = verify_roots(&buf, roots).unwrap();
+            Decoder::new(&buf, root + 2)
+                .skip_value_for_verification(&mut state)
+                .unwrap();
+            let err = Decoder::new(&buf, root)
+                .skip_value_for_verification(&mut state)
+                .unwrap_err();
+            assert!(err.to_string().contains("maximum data structure depth"));
+        }
+    }
+
+    #[test]
     fn verification_rechecks_depth_of_cached_pointer_targets() {
         // Ending in a one-element array adds one level, for 129 in total. The
         // middle link alone is 65 levels deep and valid as a root, but the
