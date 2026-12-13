@@ -1,6 +1,6 @@
-//! Basic IP lookup example.
+//! Look up a country code and a City record for one IP address.
 //!
-//! Usage: cargo run --example lookup <database.mmdb> <ip_address>
+//! `cargo run --example lookup -- <database.mmdb> <ip_address>`
 
 use std::net::IpAddr;
 

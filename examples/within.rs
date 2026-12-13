@@ -1,13 +1,10 @@
-//! Iterate over database networks matching a CIDR range.
+//! List City records for networks that overlap a CIDR range.
 //!
-//! Matching uses the database's search-tree address space. Results are not
-//! clipped to the requested range and can include an enclosing database network.
-//! Returned networks can use a different address family than the requested CIDR.
-//! See [`Reader::within()`](maxminddb::Reader::within) for IPv4/IPv6 representation rules.
+//! Each result covers a whole database network, which can extend beyond
+//! the requested range. See [`Reader::within()`](maxminddb::Reader::within)
+//! for the IPv4 and IPv6 rules.
 //!
-//! Usage: cargo run --example within <database.mmdb> <cidr>
-//!
-//! Example: cargo run --example within GeoLite2-City.mmdb "89.160.20.0/24"
+//! `cargo run --example within -- GeoLite2-City.mmdb 89.160.20.0/24`
 
 use ipnetwork::IpNetwork;
 use maxminddb::{geoip2, Within};
