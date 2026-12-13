@@ -74,13 +74,14 @@ const MAXIMUM_DATA_STRUCTURE_BYTES: usize = 2 << 20;
 const MAXIMUM_UNCHARGED_IDENTIFIER_BYTES: usize =
     MAXIMUM_DATA_STRUCTURE_BYTES / MAXIMUM_DATA_STRUCTURE_VALUES as usize;
 
-// Depth, the logical-value count, and the budget flags share one word,
+// Depth, the logical-value count, and the decoder flags share one word,
 // preserving Decoder's existing size on 64-bit targets. Keeping the payload
 // allowance separate avoids extracting and replacing it for every string.
 const DEPTH_MASK: u32 = (1 << 10) - 1;
 const BUDGET_VALUES_SHIFT: u32 = 10;
 const BUDGET_VALUES_MASK: u32 = ((1 << 17) - 1) << BUDGET_VALUES_SHIFT;
 const BUDGET_ACTIVE_MASK: u32 = 1 << 27;
+const METADATA_MASK: u32 = 1 << 28;
 
 /// Lower limit for values skipped through unknown fields or IgnoredAny.
 /// Skipping is recursive and can be reached by corrupt data that callers did
@@ -139,15 +140,25 @@ macro_rules! decode_int_like {
 }
 
 macro_rules! deserialize_direct_scalar {
-    ($name:ident, $expected_type:expr, $label:literal, $visit:ident, $decode:ident) => {
+    ($name:ident, $expected_type:ident, $label:literal, $visit:ident, $decode:ident
+        $(, $narrow_type:ident => $narrow_decode:ident)*) => {
         fn $name<V>(self, visitor: V) -> DecodeResult<V::Value>
         where
             V: Visitor<'de>,
         {
-            let (size, type_num) = self.size_and_type()?;
-            self.decode_direct(size, type_num, $expected_type, $label, |de, size| {
-                visitor.$visit(de.$decode(size)?)
-            })
+            let value = self.decode_direct_or(
+                $expected_type,
+                Decoder::$decode,
+                |de, _size, type_num| match type_num {
+                    $(
+                        $narrow_type if de.state & METADATA_MASK == 0 => {
+                            de.$narrow_decode(_size).map(Into::into)
+                        }
+                    )*
+                    _ => Err(de.type_mismatch($label, type_num)),
+                },
+            )?;
+            visitor.$visit(value)
         }
     };
 }
@@ -159,8 +170,7 @@ macro_rules! deserialize_direct_payload {
         where
             V: Visitor<'de>,
         {
-            let (size, type_num) = self.size_and_type()?;
-            self.decode_direct(size, type_num, $expected_type, $label, |de, size| {
+            self.decode_direct($expected_type, $label, |de, size| {
                 de.count_payload(size)?;
                 visitor.$visit(de.$decode(size)?)
             })
@@ -212,6 +222,13 @@ impl<'de> Decoder<'de> {
             state: 0,
             payload_remaining: MAXIMUM_DATA_STRUCTURE_BYTES as u32,
         }
+    }
+
+    /// The MMDB spec requires exact numeric types in metadata.
+    pub(crate) fn for_metadata(buf: &'de [u8]) -> Self {
+        let mut decoder = Self::new(buf, 0);
+        decoder.state |= METADATA_MASK;
+        decoder
     }
 
     /// Creates a decoder that reads no further than `limit`.
@@ -562,8 +579,7 @@ impl<'de> Decoder<'de> {
     where
         V: Visitor<'de>,
     {
-        let (size, type_num) = self.size_and_type()?;
-        self.decode_direct(size, type_num, TYPE_ARRAY, "array", |de, size| {
+        self.decode_direct(TYPE_ARRAY, "array", |de, size| {
             if size != len {
                 return Err(de.decode_error(&format!(
                     "expected tuple of length {len}, got array of length {size}"
@@ -860,8 +876,6 @@ impl<'de> Decoder<'de> {
     #[inline(always)]
     fn decode_direct<T, F>(
         &mut self,
-        size: usize,
-        type_num: usize,
         expected_type: usize,
         label: &str,
         decode: F,
@@ -869,39 +883,46 @@ impl<'de> Decoder<'de> {
     where
         F: FnOnce(&mut Self, usize) -> DecodeResult<T>,
     {
-        let (size, continuation) = match type_num {
-            TYPE_POINTER => {
-                let new_ptr = self.decode_pointer(size);
-                let saved_ptr = self.current_ptr;
-                self.current_ptr = new_ptr;
-                if let Err(error) = self.enter_nested() {
-                    self.current_ptr = saved_ptr;
-                    return Err(error);
-                }
-                let header = self.size_and_type().and_then(|(size, type_num)| {
-                    if type_num == TYPE_POINTER {
-                        Err(self.invalid_db_error("pointer points to another pointer"))
-                    } else if type_num != expected_type {
-                        Err(self.type_mismatch(label, type_num))
-                    } else {
-                        Ok(size)
-                    }
-                });
-                match header {
-                    Ok(size) => (size, Some(saved_ptr)),
-                    Err(error) => {
-                        self.exit_nested();
-                        self.current_ptr = saved_ptr;
-                        return Err(error);
-                    }
-                }
+        self.decode_direct_or(expected_type, decode, |de, _, actual| {
+            Err(de.type_mismatch(label, actual))
+        })
+    }
+
+    /// Follow at most one pointer and let the caller handle a different stored type.
+    #[inline(always)]
+    fn decode_direct_or<T, F, M>(
+        &mut self,
+        expected_type: usize,
+        decode: F,
+        mismatch: M,
+    ) -> DecodeResult<T>
+    where
+        F: FnOnce(&mut Self, usize) -> DecodeResult<T>,
+        M: FnOnce(&mut Self, usize, usize) -> DecodeResult<T>,
+    {
+        let (size, type_num) = self.size_and_type()?;
+        let (header, continuation) = if type_num == TYPE_POINTER {
+            let target = self.decode_pointer(size);
+            let saved_ptr = self.current_ptr;
+            self.current_ptr = target;
+            if let Err(error) = self.enter_nested() {
+                self.current_ptr = saved_ptr;
+                return Err(error);
             }
-            t if t == expected_type => (size, None),
-            _ => return Err(self.type_mismatch(label, type_num)),
+            (self.size_and_type(), Some(saved_ptr))
+        } else {
+            (Ok((size, type_num)), None)
         };
-        // One payload call lets visitor code inline without duplicating it
-        // for pointers and inline values.
-        let result = decode(self, size);
+
+        // Share the payload call and restore the cursor even if the target is invalid.
+        let result = match header {
+            Ok((size, actual)) if actual == expected_type => decode(self, size),
+            Ok((_, TYPE_POINTER)) => {
+                Err(self.invalid_db_error("pointer points to another pointer"))
+            }
+            Ok((size, actual)) => mismatch(self, size, actual),
+            Err(error) => Err(error),
+        };
         if let Some(saved_ptr) = continuation {
             self.exit_nested();
             self.current_ptr = saved_ptr;
@@ -1513,7 +1534,8 @@ impl<'de: 'a, 'a> de::Deserializer<'de> for &'a mut Decoder<'de> {
         TYPE_UINT32,
         "u32",
         visit_u32,
-        decode_uint32
+        decode_uint32,
+        TYPE_UINT16 => decode_uint16
     );
 
     deserialize_direct_scalar!(
@@ -1521,7 +1543,9 @@ impl<'de: 'a, 'a> de::Deserializer<'de> for &'a mut Decoder<'de> {
         TYPE_UINT64,
         "u64",
         visit_u64,
-        decode_uint64
+        decode_uint64,
+        TYPE_UINT16 => decode_uint16,
+        TYPE_UINT32 => decode_uint32
     );
 
     deserialize_direct_scalar!(
@@ -1529,10 +1553,20 @@ impl<'de: 'a, 'a> de::Deserializer<'de> for &'a mut Decoder<'de> {
         TYPE_UINT128,
         "u128",
         visit_u128,
-        decode_uint128
+        decode_uint128,
+        TYPE_UINT16 => decode_uint16,
+        TYPE_UINT32 => decode_uint32,
+        TYPE_UINT64 => decode_uint64
     );
 
-    deserialize_direct_scalar!(deserialize_i32, TYPE_INT32, "i32", visit_i32, decode_int);
+    deserialize_direct_scalar!(
+        deserialize_i32,
+        TYPE_INT32,
+        "i32",
+        visit_i32,
+        decode_int,
+        TYPE_UINT16 => decode_uint16
+    );
 
     deserialize_direct_scalar!(
         deserialize_f32,
@@ -1547,7 +1581,8 @@ impl<'de: 'a, 'a> de::Deserializer<'de> for &'a mut Decoder<'de> {
         TYPE_DOUBLE,
         "double",
         visit_f64,
-        decode_double
+        decode_double,
+        TYPE_FLOAT => decode_float
     );
 
     deserialize_direct_payload!(
@@ -1584,8 +1619,7 @@ impl<'de: 'a, 'a> de::Deserializer<'de> for &'a mut Decoder<'de> {
     where
         V: Visitor<'de>,
     {
-        let (size, type_num) = self.size_and_type()?;
-        self.decode_direct(size, type_num, TYPE_ARRAY, "array", |de, size| {
+        self.decode_direct(TYPE_ARRAY, "array", |de, size| {
             de.reserve_container_values(size, TYPE_ARRAY)?;
             de.enter_nested()?;
             let res = visitor.visit_seq(ArrayAccess { de, count: size });
@@ -1662,8 +1696,7 @@ impl<'de: 'a, 'a> de::Deserializer<'de> for &'a mut Decoder<'de> {
         let (_, type_num) = self.peek_type()?;
         match type_num {
             TYPE_MAP => {
-                let (size, type_num) = self.size_and_type()?;
-                self.decode_direct(size, type_num, TYPE_MAP, "map", |de, size| {
+                self.decode_direct(TYPE_MAP, "map", |de, size| {
                     if size != 1 {
                         return Err(de.decode_error(&format!(
                             "expected a single-entry map for an enum variant, got a map with {size} entries"
@@ -1713,8 +1746,7 @@ impl<'de> Decoder<'de> {
     where
         V: Visitor<'de>,
     {
-        let (size, type_num) = self.size_and_type()?;
-        self.decode_direct(size, type_num, TYPE_MAP, "map", |de, size| {
+        self.decode_direct(TYPE_MAP, "map", |de, size| {
             de.reserve_container_values(size, TYPE_MAP)?;
             de.enter_nested()?;
             let res = visitor.visit_map(MapAccessor::<false> {
@@ -2765,6 +2797,62 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn widening_uses_the_requested_visitor_method() {
+        // A pointer to u32::MAX followed by an inline uint16.
+        let buf = [0x20, 4, 0xa1, 42, 0xc4, 0xff, 0xff, 0xff, 0xff];
+        let mut decoder = Decoder::new(&buf, 0);
+        assert_eq!(
+            decoder.deserialize_u64(RawValueVisitor).unwrap(),
+            RawValue::U64(u64::from(u32::MAX))
+        );
+        assert_eq!(u16::deserialize(&mut decoder).unwrap(), 42);
+
+        // Types without a matching MMDB type still receive the stored type.
+        let mut decoder = Decoder::new(&[0x01, 0x03, 7], 0);
+        assert_eq!(
+            decoder.deserialize_i64(RawValueVisitor).unwrap(),
+            RawValue::U128(7)
+        );
+    }
+
+    #[test]
+    fn widening_rejects_incompatible_types_before_calling_the_visitor() {
+        // RawValueVisitor would accept all of these values.
+        let mut uint32 = Decoder::new(&[0xc1, 1], 0);
+        let mut int32 = Decoder::new(&[0x01, 0x01, 1], 0);
+        let mut uint16 = Decoder::new(&[0xa1, 1], 0);
+        let mut double = Decoder::new(&[0x68, 0, 0, 0, 0, 0, 0, 0, 0], 0);
+        for result in [
+            uint32.deserialize_u16(RawValueVisitor),
+            int32.deserialize_u64(RawValueVisitor),
+            uint16.deserialize_f64(RawValueVisitor),
+            double.deserialize_f32(RawValueVisitor),
+        ] {
+            assert!(matches!(
+                *result.unwrap_err(),
+                MaxMindDbError::Decoding { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn widening_checks_pointer_targets_and_restores_the_cursor() {
+        for target in [
+            &[0xa2, 1][..],      // Truncated uint16.
+            &[0xa3, 0, 0, 1],    // Oversized uint16.
+            &[0x20, 6, 0xa1, 1], // Pointer to a pointer to uint16.
+        ] {
+            let mut buf = vec![0x20, 4, 0xa1, 42];
+            buf.extend_from_slice(target);
+            let mut decoder = Decoder::new(&buf, 0);
+            let err = u32::deserialize(&mut decoder).unwrap_err();
+            assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
+            assert_eq!(decoder.state & super::DEPTH_MASK, 0);
+            assert_eq!(u16::deserialize(&mut decoder).unwrap(), 42);
         }
     }
 

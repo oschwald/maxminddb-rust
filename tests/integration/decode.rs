@@ -77,6 +77,38 @@ fn test_decoder() {
 }
 
 #[test]
+fn test_decoder_widens_numbers() {
+    #[derive(Deserialize)]
+    struct Wide {
+        uint16: i32,
+        uint32: u64,
+        uint64: u128,
+        float: f64,
+    }
+
+    let reader = open_test_data_reader("MaxMind-DB-test-decoder.mmdb");
+    let lookup = reader.lookup("1.1.1.0".parse().unwrap()).unwrap();
+    let record = lookup.decode::<Wide>().unwrap().unwrap();
+    assert_eq!(record.uint16, 100);
+    assert_eq!(record.uint32, 1 << 28);
+    assert_eq!(record.uint64, 1 << 60);
+    assert_eq!(record.float.to_bits(), f64::from(1.1_f32).to_bits());
+
+    let small = [PathElement::Key("uint16")];
+    assert_eq!(lookup.decode_path::<u32>(&small).unwrap(), Some(100));
+    assert_eq!(lookup.decode_path::<u64>(&small).unwrap(), Some(100));
+    assert_eq!(lookup.decode_path::<u128>(&small).unwrap(), Some(100));
+
+    let medium = [PathElement::Key("uint32")];
+    assert_eq!(lookup.decode_path::<u128>(&medium).unwrap(), Some(1 << 28));
+    // This value fits in i32, but the full range of uint32 does not.
+    assert!(matches!(
+        lookup.decode_path::<i32>(&medium),
+        Err(MaxMindDbError::Decoding { .. })
+    ));
+}
+
+#[test]
 fn test_json_serialize() {
     let reader = open_test_data_reader("GeoIP2-City-Test.mmdb");
 

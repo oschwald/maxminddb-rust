@@ -260,6 +260,30 @@ impl<'a, S: AsRef<[u8]>> LookupResult<'a, S> {
     /// Custom deserializers that bypass Serde's map and sequence entry points
     /// remain responsible for bounding their own traversal over untrusted data.
     ///
+    /// # Numeric types
+    ///
+    /// When Serde requests one of these types directly, the decoder accepts
+    /// the matching MMDB type and any listed narrower type.
+    ///
+    /// | Rust type | Accepted MMDB types |
+    /// | --- | --- |
+    /// | `u16` | uint16 |
+    /// | `u32` | uint16, uint32 |
+    /// | `u64` | uint16, uint32, uint64 |
+    /// | `u128` | uint16, uint32, uint64, uint128 |
+    /// | `i32` | uint16, int32 |
+    /// | `f32` | float |
+    /// | `f64` | float, double |
+    ///
+    /// The entire source range must fit. For example, a uint32 value of 1
+    /// decodes into `u64` but fails for `u16` and `i32`. A custom visitor
+    /// receives the widened value through the requested type's visit method.
+    ///
+    /// For `u8`, `i8`, `i16`, `i64`, and `i128`, the decoder passes the stored
+    /// type to Serde's visitor. The visitor decides which values to accept.
+    /// Serde also applies its own conversion rules to values it buffers,
+    /// such as flattened fields.
+    ///
     /// # Example
     ///
     /// ```
@@ -298,6 +322,8 @@ impl<'a, S: AsRef<[u8]>> LookupResult<'a, S> {
     /// - `Err(...)` if there's a type mismatch during navigation (e.g., `Key` on an array)
     ///
     /// If `has_data() == false`, returns `Ok(None)`.
+    /// The selected value follows the numeric type rules in [`decode()`](Self::decode).
+    ///
     /// Path traversal does not expand skipped pointer targets. Navigation and
     /// the selected value share the container and payload budgets described by
     /// [`decode()`](Self::decode); resource-limit errors include the path reached

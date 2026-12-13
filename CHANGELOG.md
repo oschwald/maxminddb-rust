@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Restored lossless numeric widening in `decode()` and `decode_path()`.
+  Since 0.28.0, a uint32 failed to decode into a `u64` field and a float
+  failed to decode into an `f64` field. Both work again. The
+  `LookupResult::decode()` documentation lists the supported conversions.
+  Metadata still requires the exact types in the MMDB specification.
 - docs.rs now builds the documentation with the `mmap` feature, so it
   includes `Reader::open_mmap` and the other memory-mapped reader items. Those
   items are marked as needing the `mmap` feature.
