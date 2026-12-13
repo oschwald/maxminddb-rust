@@ -2,75 +2,58 @@
 
 ## Unreleased
 
-- Restored lossless numeric widening in `decode()` and `decode_path()`.
-  Since 0.28.0, a uint32 failed to decode into a `u64` field and a float
-  failed to decode into an `f64` field. Both work again. The
-  `LookupResult::decode()` documentation lists the supported conversions.
-  Metadata still requires the exact types in the MMDB specification.
-- docs.rs now builds the documentation with the `mmap` feature, so it
-  includes `Reader::open_mmap` and the other memory-mapped reader items. Those
-  items are marked as needing the `mmap` feature.
-- Reduced the stack that unoptimized builds need for deeply nested data. A
-  record nested 512 levels deep, the maximum, could overflow a 2 MiB thread
-  stack in a debug build and abort the process, including a test thread.
-  Decoding it into `serde_json::Value`, a recursive `Vec` or `HashMap`
-  newtype, or a one-field recursive struct now takes about 0.6 to 1.3 MiB of
-  stack there, measured on x86-64 Linux. Wide derived structs still need
-  more, because serde's generated code adds stack for each field. Builds with
-  debug assertions enabled now only hint that three decoder helpers should be
-  inlined, so unoptimized builds keep them out of the recursive decode path.
-  Builds without debug assertions force the inlining as before, so an
-  unoptimized build with debug assertions turned off still needs about 3 MiB.
-- Fixed decoding of enum variants that carry data. The decoder read the
-  variant name and then took the payload from the next value in the data,
-  which could be a sibling value or data outside the enclosing array or map.
-  A data variant now decodes from a single-entry map from the variant name to
-  its payload, the standard Serde form, and a string naming a data variant
-  returns a decoding error. Unit variants still decode from a string name or
-  an integer index. A unit variant in map form skips the map's value, so a
-  `#[serde(other)]` variant can absorb an unknown data variant.
-- Fixed opening databases whose metadata omits the optional `languages` key.
-  The reader returned a "missing field" decoding error; it now opens them and
-  `Metadata::languages` is empty.
-- `LookupResult` now implements `Clone`, `Copy` and `Debug` for every source
-  type. The derives required the source to implement those traits too, so
-  results from `Reader<Vec<u8>>` and `Reader<Mmap>` could not be copied.
-- Fixed opening databases whose metadata `description` map repeats a language
-  key. The reader kept the last value; it now returns a decoding error, as it
-  already did for repeated top-level metadata keys. The spec requires unique
-  metadata keys. Maps in the data section are unchanged.
-- `lookup()` now returns an `InvalidDatabase` error when the search tree uses
-  every address bit without reaching a record, for example because a record
-  points back to an ancestor node. Before, it reported the address as not
-  found. Only corrupt databases are affected.
-- `networks()` and `within()` now end after reporting a search tree cycle, as
-  the Go reader does, so networks after the error are not returned. Before,
-  they kept returning the same error, up to 2^32 times for IPv4 or 2^128 times
-  for IPv6, so a loop that skipped errors did not finish. The error message now
-  ends in "(used the full address bit length without reaching a record)"
-  instead of "(traversal exceeded the address bit length)".
-- Fixed undefined behavior when a custom source's `AsRef<[u8]>` returns a
-  shorter slice after the reader was opened. Decoding a record could read past
-  the end of the slice in release builds. `decode()`, `decode_path()`, and
-  `skip_empty_values()` iteration now return an `InvalidDatabase` error instead
-  when the slice no longer covers the whole data section. Other operations on
-  such a source, such as reading the search tree, can still panic, as before.
-  `Vec<u8>`, `&[u8]`, and `Mmap` sources were not affected.
-- Fixed `Reader::verify()` giving different results on repeated calls for
-  databases with deeply nested data reached through shared pointers. A pointer
-  target already verified from a shallow position was accepted from a deeper
-  one without checking the combined depth, so the outcome depended on which
-  record was checked first. Verification now checks the combined depth and
-  checks the data records the search tree points to in order of their data
-  section offset, so the same database reports the same error on every call.
-- `Reader::verify()` now rejects a pointer that points to another pointer and
-  a map key that is not a string, either inline or behind a pointer, in both
-  the data and metadata sections. The spec forbids both. Before, `verify()`
-  could pass a database that `decode_path()` and many typed decodes, such as
-  `decode::<String>()`, reject. A data record that is itself a pointer is
-  still accepted. Lookups and decoding are unchanged, so some destinations
-  still decode these values. For example, `serde_json::Value` accepts a
-  pointer to a pointer, and a derived struct accepts a non-string key.
+### Lookups and decoding
+
+- `decode()` and `decode_path()` once again accept lossless numeric
+  conversions, such as uint32 to `u64` and float to `f64`. These stopped
+  working in 0.28.0. Metadata still requires the exact types in the spec.
+- Enum variants with data now decode from a single-entry map. The key must
+  be a UTF-8 string naming the variant. A name alone now returns an error.
+  Previously, the decoder could take the next value as the payload.
+  Unit variants accept UTF-8 string names and uint16, uint32, or uint64
+  indices. They now reject byte strings and invalid UTF-8.
+- You can now copy a `LookupResult` from any reader, including one that
+  owns its data or maps a file. `Clone`, `Copy`, and `Debug` no longer
+  require the data source to implement those traits.
+- The reader looks up IPv4 addresses and decodes one-byte pointers faster.
+- Decoding deeply nested records uses less stack space in debug builds.
+  Wide recursive structs may still need a larger thread stack.
+
+### Opening and verifying databases
+
+- The reader now opens databases that omit the optional `languages` key.
+  In that case, `Metadata::languages` is empty.
+- The reader rejects duplicate language keys in the metadata
+  `description` map. Previously, it kept the last description.
+- Opening a database can now report an unsupported major version even
+  when a new type appears before the version number in the top-level
+  metadata map. For an unknown type inside a nested map or array, the
+  reader still reports the type error.
+- `Reader::verify()` now rejects pointers to pointers and non-string map
+  keys in both metadata and data records. It also checks the full nesting
+  depth each time it reaches a shared value, so the result no longer
+  depends on which record it checks first.
+
+### Corrupt databases and custom sources
+
+- The decoder now requires a string for each map key it reads. Previously,
+  Serde could read an integer key as a struct field index.
+- The reader now rejects an extended type byte of zero. Previously, it
+  read the value as a map.
+- If a search uses every address bit without reaching a leaf, `lookup()`
+  now returns `InvalidDatabase` instead of reporting a miss. `networks()`
+  and `within()` report the error once and stop. Previously, a cycle
+  could cause the iterator to return the same error repeatedly.
+- Fixed undefined behavior when a custom `AsRef<[u8]>` source returns a
+  shorter slice after opening. If the slice no longer covers the data
+  section, `decode()`, `decode_path()`, and iteration with
+  `skip_empty_values()` now return `InvalidDatabase`. Tree traversal can
+  still panic. This did not affect `Vec<u8>`, `&[u8]`, or `Mmap`.
+
+### Documentation
+
+- The API docs on docs.rs now include `Reader::open_mmap()` and mark
+  items that require the `mmap` feature.
 
 ## 0.33.0 - 2026-11-12
 
