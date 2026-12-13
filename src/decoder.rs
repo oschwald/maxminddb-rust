@@ -3675,6 +3675,20 @@ mod tests {
     }
 
     #[test]
+    fn newtype_enum_counts_one_level_per_map() {
+        run_on_bounded_stack(|| {
+            let depth = usize::from(super::MAXIMUM_DATA_STRUCTURE_DEPTH);
+            let tag = b"\xe1\x44Next";
+            let mut buf = tag.repeat(depth + 1);
+            buf.extend_from_slice(b"\x43End");
+
+            decode_enum_at::<RecursiveEnum>(&buf, tag.len()).unwrap();
+            let err = decode_enum_at::<RecursiveEnum>(&buf, 0).unwrap_err();
+            assert!(err.to_string().contains("maximum data structure depth"));
+        });
+    }
+
+    #[test]
     fn recursive_newtype_enum_is_depth_bounded() {
         run_on_bounded_stack(|| {
             let (buf, start) = recursive_enum_chain(false);
