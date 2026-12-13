@@ -277,6 +277,72 @@ fn test_enum_deserialization() {
     assert_eq!(result.connection_type, ConnType::CableDsl);
 }
 
+#[test]
+fn map_keys_must_be_strings() {
+    #[derive(Deserialize, Debug)]
+    struct Fields {
+        _first: Option<String>,
+        #[serde(rename = "ip")]
+        _ip: Option<String>,
+    }
+
+    for (file, kind, offset) in [
+        ("libmaxminddb-non-string-map-key.mmdb", 5, 24),
+        ("libmaxminddb-non-string-pointer-map-key.mmdb", 5, 25),
+        ("libmaxminddb-non-string-bytes-map-key.mmdb", 4, 24),
+    ] {
+        let reader =
+            Reader::open_readfile(format!("test-data/bad-data/libmaxminddb/{file}")).unwrap();
+        let lookup = reader.lookup("1.1.1.1".parse().unwrap()).unwrap();
+        for err in [
+            lookup.decode::<Fields>().unwrap_err(),
+            lookup.decode::<serde_json::Value>().unwrap_err(),
+            lookup
+                .decode_path::<String>(&maxminddb::path!["ip"])
+                .unwrap_err(),
+            lookup
+                .decode::<std::collections::BTreeMap<u16, String>>()
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, MaxMindDbError::InvalidDatabase { message, offset: Some(pos) }
+                    if message == &format!("expected string map key, got type {kind}") && *pos == offset),
+                "{file}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn decode_only_checks_keys_in_maps_it_reads() {
+    #[derive(Deserialize)]
+    struct Partial<'a> {
+        after: &'a str,
+    }
+
+    // {"map": {1: "test"}, "after": "test"}
+    let reader = Reader::open_readfile(
+        "test-data/bad-data/libmaxminddb/libmaxminddb-non-string-nested-map-key.mmdb",
+    )
+    .unwrap();
+    let lookup = reader.lookup("1.1.1.1".parse().unwrap()).unwrap();
+    let partial = lookup.decode::<Partial>().unwrap().unwrap();
+    assert_eq!(partial.after, "test");
+    let after = lookup
+        .decode_path::<&str>(&maxminddb::path!["after"])
+        .unwrap();
+    assert_eq!(after, Some("test"));
+
+    for err in [
+        lookup.decode::<serde_json::Value>().unwrap_err(),
+        lookup
+            .decode_path::<&str>(&maxminddb::path!["map", "x"])
+            .unwrap_err(),
+    ] {
+        assert!(matches!(err, MaxMindDbError::InvalidDatabase { .. }));
+    }
+}
+
 /// Test serde flatten attribute with HashMap<String, IgnoredAny>
 ///
 /// Real-world GeoIP2/GeoLite2 databases don't contain u128 values, so

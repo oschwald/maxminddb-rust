@@ -484,6 +484,23 @@ fn one_node_database(languages: Option<&[&str]>) -> Vec<u8> {
 }
 
 #[test]
+fn test_reader_rejects_non_string_metadata_keys() {
+    let mut bytes = one_node_database(None);
+    let key = b"\x4brecord_size";
+    let offset = bytes.windows(key.len()).position(|w| w == key).unwrap();
+    // Serde accepts field index 8 as record_size.
+    bytes.splice(offset..offset + key.len(), [0xa1, 8]);
+    let err = Reader::from_source(bytes).unwrap_err();
+    assert!(matches!(err, MaxMindDbError::InvalidDatabase { .. }));
+
+    let err = Reader::open_readfile(
+        "test-data/bad-data/libmaxminddb/libmaxminddb-non-string-description-key.mmdb",
+    )
+    .unwrap_err();
+    assert!(matches!(err, MaxMindDbError::InvalidDatabase { .. }));
+}
+
+#[test]
 fn test_reader_requires_exact_metadata_types() {
     let mut bytes = one_node_database(None);
     let key = b"node_count";
