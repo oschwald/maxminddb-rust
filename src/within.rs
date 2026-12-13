@@ -8,26 +8,22 @@ use crate::error::MaxMindDbError;
 use crate::reader::{search_tree_too_deep_error, Reader};
 use crate::result::{LookupResult, LookupSource, NetworkKind};
 
-/// Options for network iteration.
+/// Selects which networks [`Reader::within()`] and [`Reader::networks()`]
+/// return.
 ///
-/// Controls which networks are yielded when iterating over the database
-/// with [`Reader::within()`] or [`Reader::networks()`].
+/// The default skips IPv4 aliases and networks without a record.
+/// An empty map or array still counts as a record.
 ///
 /// # Example
+///
+/// Include IPv4 aliases and skip empty maps and arrays.
 ///
 /// ```
 /// use maxminddb::WithinOptions;
 ///
-/// // Default options (skip aliases, skip networks without data, include empty values)
-/// let opts = WithinOptions::default();
-///
-/// // Include aliased networks (IPv4 networks via IPv6 aliases)
-/// let opts = WithinOptions::default().include_aliased_networks();
-///
-/// // Skip empty values and include networks without data
-/// let opts = WithinOptions::default()
-///     .skip_empty_values()
-///     .include_networks_without_data();
+/// let options = WithinOptions::default()
+///     .include_aliased_networks()
+///     .skip_empty_values();
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WithinOptions {
@@ -40,35 +36,31 @@ pub struct WithinOptions {
 }
 
 impl WithinOptions {
-    /// Include IPv4 networks multiple times when accessed via IPv6 aliases.
+    /// Includes IPv6 aliases of the IPv4 subtree.
     ///
-    /// In IPv6 databases, IPv4 networks are stored at `::0/96`. However, the
-    /// same data is accessible through several IPv6 prefixes (e.g.,
-    /// `::ffff:0:0/96` for IPv4-mapped IPv6). By default, these aliases are
-    /// skipped to avoid yielding the same network multiple times.
-    ///
-    /// When enabled, the iterator will yield these aliased networks.
+    /// In an IPv6 database, paths such as `::ffff:0:0/96` can lead to
+    /// the same IPv4 subtree as `::/96`. Use this option to visit those
+    /// networks again under their IPv6 prefixes.
     #[must_use]
     pub fn include_aliased_networks(mut self) -> Self {
         self.include_aliased_networks = true;
         self
     }
 
-    /// Include networks that have no associated data record.
+    /// Includes networks without a record.
     ///
-    /// Some tree nodes point to "no data" (the node_count sentinel). By default
-    /// these are skipped. When enabled, these networks are yielded and
-    /// [`LookupResult::has_data()`] returns `false` for them.
+    /// [`LookupResult::has_data()`] returns `false` for these networks.
     #[must_use]
     pub fn include_networks_without_data(mut self) -> Self {
         self.include_networks_without_data = true;
         self
     }
 
-    /// Skip networks whose data is an empty map or empty array.
+    /// Skips records whose top-level value is an empty map or array.
+    /// For example, this skips `{}` and `[]` but keeps `{"subdivisions": []}`.
     ///
-    /// Some databases store empty maps `{}` or empty arrays `[]` for records
-    /// without meaningful data. This option filters them out.
+    /// This leaves [`include_networks_without_data()`](Self::include_networks_without_data)
+    /// unchanged. A network without a record has no value to skip.
     #[must_use]
     pub fn skip_empty_values(mut self) -> Self {
         self.skip_empty_values = true;
@@ -83,28 +75,21 @@ pub(crate) struct WithinNode {
     pub(crate) prefix_len: usize,
 }
 
-/// Iterator over database networks matching a CIDR range.
+/// Visits database networks in depth-first order.
 ///
-/// Created by [`Reader::within()`](crate::Reader::within) or
-/// [`Reader::networks()`](crate::Reader::networks). Yields
-/// [`LookupResult`] for matching networks, subject to [`WithinOptions`].
-/// Matching uses the database's search-tree address space. Results are not
-/// clipped to the requested range and can include an enclosing database network.
-/// Returned networks can use a different address family than the requested CIDR.
-/// See [`Reader::within()`](crate::Reader::within) for IPv4/IPv6 representation rules.
+/// [`Reader::within()`] and [`Reader::networks()`] return this iterator.
+/// Each item is a [`LookupResult`] or an error. Use [`LookupResult::network()`]
+/// to get the whole network and [`LookupResult::decode()`] to read its record.
+/// See [`Reader::within()`] for how the reader handles IPv4 and IPv6 ranges.
 ///
-/// Networks are yielded in depth-first order through the search tree.
-/// Use [`LookupResult::decode()`](crate::LookupResult::decode) to
-/// deserialize the data for each result.
-///
-/// If the search tree contains a cycle, or any branch is deeper than the
-/// address, the iterator yields one [`MaxMindDbError::InvalidDatabase`] error
-/// and then ends, so later networks are not returned.
+/// If the iterator uses all address bits on a branch without reaching a
+/// leaf, it yields one [`MaxMindDbError::InvalidDatabase`] error and ends.
+/// This can happen when the branch contains a cycle.
 ///
 /// # Example
 ///
 /// ```
-/// use maxminddb::{Reader, WithinOptions, geoip2};
+/// use maxminddb::{Reader, geoip2};
 ///
 /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
 /// for result in reader.within("89.160.20.0/24".parse().unwrap(), Default::default()).unwrap() {

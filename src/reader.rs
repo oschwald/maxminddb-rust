@@ -319,31 +319,26 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         }
     }
 
-    /// Iterate over all networks in the database.
+    /// Iterates over the whole database.
     ///
-    /// This is a convenience method equivalent to calling [`within()`](Self::within)
-    /// with `0.0.0.0/0` for IPv4-only databases or `::/0` for IPv6 databases.
+    /// This calls [`within()`](Self::within) with `0.0.0.0/0` for an IPv4
+    /// database or `::/0` for an IPv6 database. By default, the iterator
+    /// skips IPv4 aliases and networks without a record. See [`WithinOptions`].
     ///
-    /// # Arguments
+    /// # Example
     ///
-    /// * `options` - Controls which networks are yielded. Use [`Default::default()`]
-    ///   for standard behavior.
+    /// Print the first ten networks with data.
     ///
-    /// # Examples
-    ///
-    /// Iterate over all networks with default options:
     /// ```
-    /// use maxminddb::{geoip2, Reader};
+    /// use maxminddb::Reader;
     ///
-    /// let reader = Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-    ///
-    /// let mut count = 0;
-    /// for result in reader.networks(Default::default()).unwrap() {
-    ///     let lookup = result.unwrap();
-    ///     count += 1;
-    ///     if count >= 10 { break; }
+    /// # fn main() -> Result<(), maxminddb::MaxMindDbError> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// for result in reader.networks(Default::default())?.take(10) {
+    ///     println!("{}", result?.network()?);
     /// }
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn networks(&'de self, options: WithinOptions) -> Result<Within<'de, S>, MaxMindDbError> {
         let cidr = if self.metadata.ip_version == 6 {
@@ -354,71 +349,62 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         self.within(cidr, options)
     }
 
-    /// Iterate over database networks matching a CIDR range.
+    /// Iterates over whole database networks that overlap a CIDR range.
     ///
-    /// Returns an iterator that yields [`LookupResult`] for networks that overlap
-    /// the range in the database's search-tree address space, subject to `options`.
-    /// Results are not clipped to the requested range. If the range is inside a
-    /// larger database network in that address space, the iterator can yield that
-    /// enclosing network.
+    /// If the requested range lies inside a larger network, the iterator
+    /// returns that network in full. By default, it skips aliases and
+    /// networks without a record, but includes empty maps and arrays.
+    /// See [`WithinOptions`] to change these defaults.
     ///
-    /// In IPv6 databases, IPv4 CIDRs are searched under `::/96`. Iteration reports
-    /// networks in that IPv4 subtree as IPv4, even for an IPv6 CIDR. If the search
-    /// reaches a record before the IPv4 subtree, the result remains IPv6. Returned
-    /// networks therefore need not share the CIDR's address family. IPv4-only
-    /// databases reject IPv6 CIDRs.
+    /// In an IPv6 database, the reader searches for IPv4 addresses under
+    /// `::/96`. The iterator reports networks in that subtree as IPv4 even
+    /// if you requested an IPv6 range. If the search reaches a record
+    /// before the subtree begins, it reports an IPv6 network even for an
+    /// IPv4 query.
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `cidr` - The CIDR range to iterate over.
-    /// * `options` - Controls which networks are yielded. Use [`Default::default()`]
-    ///   for standard behavior (skip aliases, skip networks without data, include
-    ///   empty values).
+    /// An IPv6 range in an IPv4-only database returns
+    /// [`MaxMindDbError::InvalidInput`]. Check each item for errors during
+    /// iteration. See [`Within`] for when iteration stops.
     ///
     /// # Examples
     ///
-    /// Iterate over all IPv4 networks:
+    /// Print the English city names for a subnet.
+    ///
     /// ```
-    /// use ipnetwork::IpNetwork;
     /// use maxminddb::{geoip2, Reader};
     ///
-    /// let reader = Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-    ///
-    /// let ipv4_all = IpNetwork::V4("0.0.0.0/0".parse().unwrap());
-    /// let mut count = 0;
-    /// for result in reader.within(ipv4_all, Default::default()).unwrap() {
-    ///     let lookup = result.unwrap();
-    ///     let network = lookup.network().unwrap();
-    ///     let city: geoip2::City = lookup.decode().unwrap().unwrap();
-    ///     let city_name = city.city.names.english;
-    ///     println!("Network: {}, City: {:?}", network, city_name);
-    ///     count += 1;
-    ///     if count >= 10 { break; } // Limit output for example
-    /// }
-    /// ```
-    ///
-    /// Search within a specific subnet:
-    /// ```
-    /// use ipnetwork::IpNetwork;
-    /// use maxminddb::{geoip2, Reader};
-    ///
-    /// let reader = Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-    ///
-    /// let subnet = IpNetwork::V4("192.168.0.0/16".parse().unwrap());
-    /// for result in reader.within(subnet, Default::default()).unwrap() {
-    ///     match result {
-    ///         Ok(lookup) => {
-    ///             let network = lookup.network().unwrap();
-    ///             println!("Found: {}", network);
-    ///         }
-    ///         Err(e) => eprintln!("Error: {}", e),
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let subnet = "89.160.20.0/24".parse()?;
+    /// for result in reader.within(subnet, Default::default())? {
+    ///     let lookup = result?;
+    ///     if let Some(city) = lookup.decode::<geoip2::City>()? {
+    ///         println!("{}: {:?}", lookup.network()?, city.city.names.english);
     ///     }
     /// }
+    /// # Ok(())
+    /// # }
     /// ```
     ///
-    /// A requested range inside a larger database network returns that network:
+    /// Use `0.0.0.0/0` to visit the entire IPv4 range.
+    ///
+    /// ```
+    /// use maxminddb::Reader;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let range = "0.0.0.0/0".parse()?;
+    /// for result in reader.within(range, Default::default())? {
+    ///     println!("{}", result?.network()?);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A single address can match a larger network.
+    ///
     /// ```
     /// use maxminddb::Reader;
     ///
@@ -432,7 +418,8 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     /// assert!(results.next().is_none());
     /// ```
     ///
-    /// IPv6 CIDRs can return IPv4 networks, and IPv4 CIDRs can return IPv6 networks:
+    /// These queries return a network in the other address family.
+    ///
     /// ```
     /// use maxminddb::Reader;
     ///
@@ -448,9 +435,9 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     /// }
     /// ```
     ///
-    /// Include networks without data:
+    /// Find networks without records.
+    ///
     /// ```
-    /// use ipnetwork::IpNetwork;
     /// use maxminddb::{Reader, WithinOptions};
     ///
     /// let reader = Reader::open_readfile(
