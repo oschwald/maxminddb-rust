@@ -460,11 +460,20 @@ impl<'de> Decoder<'de> {
         let mut type_num = usize::from(ctrl_byte >> 5);
         // Extended type: type 0 means read next byte for actual type
         if type_num == TYPE_EXTENDED {
-            // Widen before adding so malformed bytes cannot overflow.
-            type_num = usize::from(self.eat_byte()?) + TYPE_MAP;
+            type_num = self.extended_type()?;
         }
         self.size_from_ctrl_byte(ctrl_byte, type_num)
             .map(|size| (size, type_num))
+    }
+
+    #[inline]
+    fn extended_type(&mut self) -> DecodeResult<usize> {
+        let byte = self.eat_byte()?;
+        if byte == 0 {
+            return Err(self.invalid_db_error("invalid extended type byte 0"));
+        }
+        // Extended types start at 8. Widen before adding to avoid overflow.
+        Ok(usize::from(byte) + TYPE_MAP)
     }
 
     fn decode_any<V: Visitor<'de>>(&mut self, visitor: V) -> DecodeResult<V::Value> {
@@ -1280,7 +1289,7 @@ impl<'de> Decoder<'de> {
     fn target_type(&mut self) -> DecodeResult<usize> {
         let type_num = usize::from(self.eat_byte()? >> 5);
         if type_num == TYPE_EXTENDED {
-            return Ok(usize::from(self.eat_byte()?) + TYPE_MAP);
+            return self.extended_type();
         }
         Ok(type_num)
     }
@@ -1293,8 +1302,8 @@ impl<'de> Decoder<'de> {
         if type_num != TYPE_EXTENDED {
             return self.map_key_type_error(type_num);
         }
-        match self.eat_byte() {
-            Ok(byte) => self.map_key_type_error(usize::from(byte) + TYPE_MAP),
+        match self.extended_type() {
+            Ok(kind) => self.map_key_type_error(kind),
             Err(error) => error,
         }
     }
@@ -2199,7 +2208,7 @@ mod tests {
     #[test]
     fn raw_string_mode_recurses_through_maps() {
         let encoded = [
-            0x02, 0x00, // map with two entries
+            0xe2, // map with two entries
             0x44, b't', b'e', b'x', b't', // "text"
             0x41, 0xff, // invalid UTF-8 string value
             0x44, b'b', b'l', b'o', b'b', // "blob"
@@ -2244,9 +2253,9 @@ mod tests {
     #[test]
     fn raw_string_mode_restores_pointer_continuation_in_maps() {
         let encoded = [
-            0x02, 0x00, // map with two entries
+            0xe2, // map with two entries
             0x41, b'a', // "a"
-            0x20, 0x0a, // pointer to the string at offset ten
+            0x20, 0x09, // pointer to the string at offset nine
             0x41, b'b', // "b"
             0x41, b'y', // "y"
             0x41, b'x', // pointed-to string "x"
@@ -2266,7 +2275,7 @@ mod tests {
 
     #[test]
     fn raw_string_mode_decodes_all_scalar_types() {
-        let mut encoded = vec![0x08, 0x00]; // map with eight entries
+        let mut encoded = vec![0xe8]; // map with eight entries
 
         encoded.extend_from_slice(&[0x41, b'd', 0x68]);
         encoded.extend_from_slice(&1.5_f64.to_be_bytes());
@@ -2319,6 +2328,19 @@ mod tests {
     }
 
     #[test]
+    fn extended_type_zero_is_not_a_map() {
+        let msg = "invalid extended type byte 0";
+        for buf in [&[0, 0][..], &[0xe1, 0, 0, 0x40]] {
+            assert_invalid_database(verify_buffer(buf, &[0]), msg);
+            assert_invalid_database(Decoder::new(buf, 0).skip_value(), msg);
+        }
+        // Only verification follows the skipped key pointer.
+        let buf = &[0xe1, 0x20, 4, 0x40, 0, 0];
+        assert_invalid_database(verify_buffer(buf, &[0]), msg);
+        Decoder::new(buf, 0).skip_value().unwrap();
+    }
+
+    #[test]
     fn malformed_extended_types_return_errors_instead_of_overflowing() {
         for extended_type in 249..=u8::MAX {
             let encoded = [0x00, extended_type];
@@ -2364,7 +2386,7 @@ mod tests {
         }
 
         let encoded = [
-            0x01, 0x00, // map with one entry
+            0xe1, // map with one entry
             0x41, b'k', // "k"
             0x45, b'h', b'e', b'l', b'l', b'o', // "hello"
         ];

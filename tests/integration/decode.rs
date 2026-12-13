@@ -353,6 +353,26 @@ fn decode_only_checks_keys_in_maps_it_reads() {
     }
 }
 
+#[test]
+fn extended_type_zero_fails_on_decode_and_skip() {
+    let reader =
+        Reader::open_readfile("test-data/bad-data/libmaxminddb/libmaxminddb-extended-type-0.mmdb")
+            .unwrap();
+    let lookup = reader.lookup("1.1.1.1".parse().unwrap()).unwrap();
+    for err in [
+        lookup.decode::<serde_json::Value>().unwrap_err(),
+        lookup
+            .decode_path::<&str>(&maxminddb::path!["after"])
+            .unwrap_err(),
+    ] {
+        assert!(matches!(err, MaxMindDbError::InvalidDatabase { .. }));
+        assert!(
+            err.to_string().contains("invalid extended type byte 0"),
+            "{err}"
+        );
+    }
+}
+
 /// Test serde flatten attribute with HashMap<String, IgnoredAny>
 ///
 /// Real-world GeoIP2/GeoLite2 databases don't contain u128 values, so
