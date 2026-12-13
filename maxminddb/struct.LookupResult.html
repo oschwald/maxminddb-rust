@@ -25,7 +25,7 @@ without immediately decoding the data. You can:</p>
         .decode_path(<span class="kw-2">&amp;</span><span class="macro">path!</span>[<span class="string">"country"</span>, <span class="string">"iso_code"</span>])
         .unwrap();
     <span class="macro">println!</span>(<span class="string">"Country: {:?}"</span>, country_code);
-}</code></pre></div></div></details><h2 id="implementations" class="section-header">Implementations<a href="#implementations" class="anchor">§</a></h2><div id="implementations-list"><details class="toggle implementors-toggle" open><summary><section id="impl-LookupResult%3C'a,+S%3E" class="impl"><a class="src rightside" href="../src/maxminddb/result.rs.html#98-429">Source</a><a href="#impl-LookupResult%3C'a,+S%3E" class="anchor">§</a><h3 class="code-header">impl&lt;'a, S: <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.AsRef.html" title="trait core::convert::AsRef">AsRef</a>&lt;[<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u8.html">u8</a>]&gt;&gt; <a class="struct" href="struct.LookupResult.html" title="struct maxminddb::LookupResult">LookupResult</a>&lt;'a, S&gt;</h3></section></summary><div class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.has_data" class="method"><a class="src rightside" href="../src/maxminddb/result.rs.html#149-151">Source</a><h4 class="code-header">pub fn <a href="#method.has_data" class="fn">has_data</a>(&amp;self) -&gt; <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.bool.html">bool</a></h4></section></summary><div class="docblock"><p>Returns true if the database contains data for this IP address.</p>
+}</code></pre></div></div></details><h2 id="implementations" class="section-header">Implementations<a href="#implementations" class="anchor">§</a></h2><div id="implementations-list"><details class="toggle implementors-toggle" open><summary><section id="impl-LookupResult%3C'a,+S%3E" class="impl"><a class="src rightside" href="../src/maxminddb/result.rs.html#98-455">Source</a><a href="#impl-LookupResult%3C'a,+S%3E" class="anchor">§</a><h3 class="code-header">impl&lt;'a, S: <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.AsRef.html" title="trait core::convert::AsRef">AsRef</a>&lt;[<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u8.html">u8</a>]&gt;&gt; <a class="struct" href="struct.LookupResult.html" title="struct maxminddb::LookupResult">LookupResult</a>&lt;'a, S&gt;</h3></section></summary><div class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.has_data" class="method"><a class="src rightside" href="../src/maxminddb/result.rs.html#149-151">Source</a><h4 class="code-header">pub fn <a href="#method.has_data" class="fn">has_data</a>(&amp;self) -&gt; <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.bool.html">bool</a></h4></section></summary><div class="docblock"><p>Returns true if the database contains data for this IP address.</p>
 <p>Note that <code>false</code> means the database has no data for this IP,
 which is different from an error during lookup.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="method.network" class="method"><a class="src rightside" href="../src/maxminddb/result.rs.html#167-185">Source</a><h4 class="code-header">pub fn <a href="#method.network" class="fn">network</a>(&amp;self) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;IpNetwork, <a class="enum" href="enum.MaxMindDbError.html" title="enum maxminddb::MaxMindDbError">MaxMindDbError</a>&gt;</h4></section></summary><div class="docblock"><p>Returns the network containing the looked-up IP address.</p>
@@ -45,7 +45,7 @@ IPv4 representation.</p>
 <p>Multiple IP addresses often point to the same data record. This
 offset can be used to deduplicate decoding or cache results.</p>
 <p>Returns <code>None</code> if the IP was not found.</p>
-</div></details><details class="toggle method-toggle" open><summary><section id="method.decode" class="method"><a class="src rightside" href="../src/maxminddb/result.rs.html#279-291">Source</a><h4 class="code-header">pub fn <a href="#method.decode" class="fn">decode</a>&lt;T&gt;(&amp;self) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="enum" href="https://doc.rust-lang.org/1.100.1/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;T&gt;, <a class="enum" href="enum.MaxMindDbError.html" title="enum maxminddb::MaxMindDbError">MaxMindDbError</a>&gt;<div class="where">where
+</div></details><details class="toggle method-toggle" open><summary><section id="method.decode" class="method"><a class="src rightside" href="../src/maxminddb/result.rs.html#303-315">Source</a><h4 class="code-header">pub fn <a href="#method.decode" class="fn">decode</a>&lt;T&gt;(&amp;self) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="enum" href="https://doc.rust-lang.org/1.100.1/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;T&gt;, <a class="enum" href="enum.MaxMindDbError.html" title="enum maxminddb::MaxMindDbError">MaxMindDbError</a>&gt;<div class="where">where
     T: <a class="trait" href="https://docs.rs/serde_core/1.0.230/serde_core/de/trait.Deserialize.html" title="trait serde_core::de::Deserialize">Deserialize</a>&lt;'a&gt;,</div></h4></section></summary><div class="docblock"><p>Decodes the full record into the specified type.</p>
 <p>Returns:</p>
 <ul>
@@ -106,6 +106,26 @@ valid oversized MMDB list that reaches the schema visitor returns
 fail earlier with their corresponding error variants.
 Custom deserializers that bypass Serde’s map and sequence entry points
 remain responsible for bounding their own traversal over untrusted data.</p>
+<h5 id="numeric-types"><a class="doc-anchor" href="#numeric-types">§</a>Numeric types</h5>
+<p>When Serde requests one of these types directly, the decoder accepts
+the matching MMDB type and any listed narrower type.</p>
+<div class="table"><table><thead><tr><th>Rust type</th><th>Accepted MMDB types</th></tr></thead><tbody>
+<tr><td><code>u16</code></td><td>uint16</td></tr>
+<tr><td><code>u32</code></td><td>uint16, uint32</td></tr>
+<tr><td><code>u64</code></td><td>uint16, uint32, uint64</td></tr>
+<tr><td><code>u128</code></td><td>uint16, uint32, uint64, uint128</td></tr>
+<tr><td><code>i32</code></td><td>uint16, int32</td></tr>
+<tr><td><code>f32</code></td><td>float</td></tr>
+<tr><td><code>f64</code></td><td>float, double</td></tr>
+</tbody></table>
+</div>
+<p>The entire source range must fit. For example, a uint32 value of 1
+decodes into <code>u64</code> but fails for <code>u16</code> and <code>i32</code>. A custom visitor
+receives the widened value through the requested type’s visit method.</p>
+<p>For <code>u8</code>, <code>i8</code>, <code>i16</code>, <code>i64</code>, and <code>i128</code>, the decoder passes the stored
+type to Serde’s visitor. The visitor decides which values to accept.
+Serde also applies its own conversion rules to values it buffers,
+such as flattened fields.</p>
 <h5 id="example-1"><a class="doc-anchor" href="#example-1">§</a>Example</h5>
 <div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>maxminddb::{Reader, geoip2};
 <span class="kw">use </span>std::net::IpAddr;
@@ -116,7 +136,7 @@ remain responsible for bounding their own traversal over untrusted data.</p>
 <span class="kw">let </span>result = reader.lookup(ip).unwrap();
 <span class="kw">if let </span><span class="prelude-val">Some</span>(city) = result.decode::&lt;geoip2::City&gt;()<span class="question-mark">? </span>{
     <span class="macro">println!</span>(<span class="string">"Found city data"</span>);
-}</code></pre></div></div></details><details class="toggle method-toggle" open><summary><section id="method.decode_path" class="method"><a class="src rightside" href="../src/maxminddb/result.rs.html#333-339">Source</a><h4 class="code-header">pub fn <a href="#method.decode_path" class="fn">decode_path</a>&lt;T&gt;(
+}</code></pre></div></div></details><details class="toggle method-toggle" open><summary><section id="method.decode_path" class="method"><a class="src rightside" href="../src/maxminddb/result.rs.html#359-365">Source</a><h4 class="code-header">pub fn <a href="#method.decode_path" class="fn">decode_path</a>&lt;T&gt;(
     &amp;self,
     path: &amp;[<a class="enum" href="enum.PathElement.html" title="enum maxminddb::PathElement">PathElement</a>&lt;'_&gt;],
 ) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="enum" href="https://doc.rust-lang.org/1.100.1/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;T&gt;, <a class="enum" href="enum.MaxMindDbError.html" title="enum maxminddb::MaxMindDbError">MaxMindDbError</a>&gt;<div class="where">where
@@ -128,7 +148,8 @@ remain responsible for bounding their own traversal over untrusted data.</p>
 <li><code>Err(...)</code> if there’s a type mismatch during navigation (e.g., <code>Key</code> on an array)</li>
 </ul>
 <p>If <code>has_data() == false</code>, returns <code>Ok(None)</code>.
-Path traversal does not expand skipped pointer targets. Navigation and
+The selected value follows the numeric type rules in <a href="struct.LookupResult.html#method.decode" title="method maxminddb::LookupResult::decode"><code>decode()</code></a>.</p>
+<p>Path traversal does not expand skipped pointer targets. Navigation and
 the selected value share the container and payload budgets described by
 <a href="struct.LookupResult.html#method.decode" title="method maxminddb::LookupResult::decode"><code>decode()</code></a>; resource-limit errors include the path reached
 when the limit was detected.</p>
