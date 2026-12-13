@@ -484,6 +484,21 @@ fn one_node_database(languages: Option<&[&str]>) -> Vec<u8> {
 }
 
 #[test]
+fn test_reader_requires_exact_metadata_types() {
+    let mut bytes = one_node_database(None);
+    let key = b"node_count";
+    let offset = bytes.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+    assert_eq!(bytes[offset], 0xc1);
+    bytes[offset] = 0xa1; // Store the same value as uint16 instead of uint32.
+
+    let err = Reader::from_source(bytes).unwrap_err();
+    assert!(matches!(
+        err,
+        MaxMindDbError::Decoding { ref message, .. } if message.contains("expected u32")
+    ));
+}
+
+#[test]
 fn test_reader_opens_database_without_languages() {
     let reader = Reader::from_source(one_node_database(None)).unwrap();
 
