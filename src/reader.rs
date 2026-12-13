@@ -1064,19 +1064,17 @@ fn find_address_in_tree_v4<R: SearchTreeRecord>(
     node_count: usize,
     ip: u32,
 ) -> (usize, usize) {
+    debug_assert!(start_depth < 32);
     let mut node = start_node;
-    let mut prefix_len = 32;
-
+    let mut bits = ip << start_depth;
     for i in start_depth..32 {
         if node >= node_count {
-            prefix_len = i;
-            break;
+            return (node, i);
         }
-        let bit = ((ip >> (31 - i)) & 1) as usize;
-        node = R::read_node(buf, node, bit);
+        node = R::read_node(buf, node, (bits >> 31) as usize);
+        bits <<= 1;
     }
-
-    (node, prefix_len)
+    (node, 32)
 }
 
 #[inline(always)]
@@ -1167,6 +1165,48 @@ mod tests {
             if has_ipv6 {
                 let depth = max_depth(&reader.lookup_index.ipv6[..]);
                 assert_eq!(depth, Some(LOOKUP_INDEX_BITS_V6 as u8), "{family}");
+            }
+        }
+    }
+
+    #[test]
+    fn ipv4_walk_matches_bitwise_reference() {
+        fn reference(reader: &Reader<Vec<u8>>, ip: u32) -> (usize, usize) {
+            let mut node = reader.ipv4_start;
+            for depth in 0..32 {
+                if node >= reader.node_count {
+                    return (node, depth);
+                }
+                let bit = (ip >> (31 - depth)) & 1;
+                node = reader.read_node(node, bit as usize);
+            }
+            (node, 32)
+        }
+
+        for bits in TEST_RECORD_SIZES {
+            for family in ["ipv4", "mixed"] {
+                let name = format!("MaxMind-DB-test-{family}-{bits}.mmdb");
+                let indexed = open_test_reader(&name);
+                let direct = open_test_reader(&name).without_lookup_index();
+                let mut addresses = vec![0, u32::MAX];
+                addresses.extend((0..32).map(|bit| 1u32 << bit));
+                addresses.extend((0..32).map(|bit| u32::MAX >> bit));
+                let options = WithinOptions::default().include_networks_without_data();
+                for result in indexed.networks(options).unwrap() {
+                    if let IpNetwork::V4(n) = result.unwrap().network().unwrap() {
+                        addresses.extend([u32::from(n.network()), u32::from(n.broadcast())]);
+                    }
+                }
+                for ip in addresses {
+                    let expected = reference(&indexed, ip);
+                    for reader in [&indexed, &direct] {
+                        assert_eq!(
+                            reader.find_address_in_tree_v4(ip),
+                            expected,
+                            "{name}: {ip:x}"
+                        );
+                    }
+                }
             }
         }
     }
