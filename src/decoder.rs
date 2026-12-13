@@ -88,13 +88,6 @@ const METADATA_MASK: u32 = 1 << 28;
 /// not explicitly request, so keep the limit below small default thread stacks.
 const MAXIMUM_SKIPPED_DATA_STRUCTURE_DEPTH: u16 = 128;
 
-/// Whether a type is a known data type that is not valid as a map key. A key
-/// of any other type, apart from a string or a pointer, has a type this
-/// decoder doesn't know.
-fn is_known_non_key_type(type_num: usize) -> bool {
-    matches!(type_num, TYPE_DOUBLE..=TYPE_ARRAY | TYPE_BOOL | TYPE_FLOAT)
-}
-
 macro_rules! decode_int_like {
     ($name:ident, $ty:ty, $max_size:expr, $label:literal, $zero:expr) => {
         fn $name(&mut self, size: usize) -> DecodeResult<$ty> {
@@ -210,6 +203,29 @@ impl<'de> Decoder<'de> {
         let mut decoder = Self::new(buf, 0);
         decoder.state |= METADATA_MASK;
         decoder
+    }
+
+    /// Look for the major version after metadata decoding fails. A newer
+    /// format may put an unfamiliar value before the version field.
+    pub(crate) fn metadata_major_version(&mut self) -> DecodeResult<Option<u16>> {
+        let (entries, kind) = self.consume_container_header()?;
+        if kind != TYPE_MAP {
+            return Ok(None);
+        }
+        for _ in 0..entries {
+            if self.read_str_as_bytes()? == b"binary_format_major_version" {
+                return serde::Deserialize::deserialize(self).map(Some);
+            }
+            let (size, kind) = self.size_and_type()?;
+            if is_known_type(kind) {
+                self.skip_value_inner(size, kind, 0)?;
+            } else {
+                // Only for this diagnostic, treat an unsupported type's
+                // size as its byte length. This includes types 12 and 13.
+                self.skip_bytes(size, "metadata value")?;
+            }
+        }
+        Ok(None)
     }
 
     /// Creates a decoder that reads no further than `limit`.
@@ -1264,7 +1280,7 @@ impl<'de> Decoder<'de> {
         self.current_ptr = target;
         let error = match self.target_type() {
             Ok(TYPE_POINTER) => self.invalid_db_error("pointer points to another pointer"),
-            Ok(type_num) if is_known_non_key_type(type_num) => {
+            Ok(type_num) if is_known_type(type_num) => {
                 self.current_ptr = continuation;
                 self.map_key_type_error(type_num)
             }
@@ -1314,7 +1330,7 @@ impl<'de> Decoder<'de> {
         // Strings are valid keys, and pointer keys take their own path, so
         // neither type reaches this function.
         debug_assert!(type_num != TYPE_STRING && type_num != TYPE_POINTER);
-        if is_known_non_key_type(type_num) {
+        if is_known_type(type_num) {
             self.invalid_db_error(&format!("expected string map key, got type {type_num}"))
         } else {
             // Match the skip path's error for types this decoder doesn't know.
@@ -1380,6 +1396,10 @@ impl<'de> Decoder<'de> {
         state.deepest = state.deepest.max(outer_deepest);
         Ok(())
     }
+}
+
+fn is_known_type(type_num: usize) -> bool {
+    matches!(type_num, TYPE_POINTER..=TYPE_ARRAY | TYPE_BOOL | TYPE_FLOAT)
 }
 
 // Keep successful scalar and visitor results small by boxing the error.

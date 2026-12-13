@@ -484,6 +484,61 @@ fn one_node_database(languages: Option<&[&str]>) -> Vec<u8> {
 }
 
 #[test]
+fn test_unsupported_version_takes_priority_over_unknown_metadata_type() {
+    let mut bytes =
+        std::fs::read("test-data/bad-data/libmaxminddb/libmaxminddb-major-version-3.mmdb").unwrap();
+    let key = b"binary_format_major_version";
+    let offset = bytes.windows(key.len()).position(|w| w == key).unwrap();
+    let header = offset - 3;
+    assert_eq!(&bytes[header..header + 2], &[0, 9]);
+    let version = offset + key.len();
+    assert_eq!(&bytes[version..version + 3], &[0xa2, 0, 3]);
+
+    // Try both deprecated types and a type newer than the reader.
+    for kind in [12, 13, 16] {
+        let mut database = bytes.clone();
+        database[header + 1] = kind - 7;
+        let err = Reader::from_source(&database).unwrap_err();
+        assert!(
+            matches!(&err, MaxMindDbError::InvalidDatabase { message, .. }
+                if message == "binary_format_major_version - Expected: 2 Actual: 3"),
+            "{err}"
+        );
+
+        // In version 2, report the unknown type at its original offset.
+        database[version + 2] = 2;
+        let err = Reader::from_source(&database).unwrap_err();
+        assert!(
+            matches!(&err, MaxMindDbError::InvalidDatabase { message, offset: Some(pos) }
+                if message == &format!("unknown data type: {kind}") && *pos == header + 2),
+            "{err}"
+        );
+    }
+
+    // The version check can skip an unfamiliar top-level value. Inside
+    // an array or map, keep the original type error and its offset.
+    for container in [&[0x01, 0x04][..], &[0xe1, 0x41, b'k']] {
+        let mut nested = bytes.clone();
+        nested.splice(header..header, container.iter().copied());
+        let err = Reader::from_source(nested).unwrap_err();
+        assert!(
+            matches!(&err, MaxMindDbError::InvalidDatabase { message, offset: Some(pos) }
+                if message.contains("unknown data type: 16") && *pos == header + container.len() + 2),
+            "{err}"
+        );
+    }
+
+    // A version inside the unknown value is not a metadata key.
+    bytes[version + 2] = 2;
+    let mut payload = vec![0x5b];
+    payload.extend_from_slice(key);
+    payload.extend_from_slice(&[0xa1, 3]);
+    bytes.splice(header..header + 2, [29, 9, 1].into_iter().chain(payload));
+    let err = Reader::from_source(&bytes).unwrap_err();
+    assert!(err.to_string().contains("unknown data type: 16"), "{err}");
+}
+
+#[test]
 fn test_reader_rejects_non_string_metadata_keys() {
     let mut bytes = one_node_database(None);
     let key = b"\x4brecord_size";

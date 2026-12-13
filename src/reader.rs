@@ -181,8 +181,18 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         let data_section_end = metadata_marker_start(metadata_start)?;
         let metadata_bytes = &buf.as_ref()[metadata_start..];
         let mut type_decoder = decoder::Decoder::for_metadata(metadata_bytes);
-        let metadata = Metadata::deserialize(&mut type_decoder)
-            .map_err(|error| error.with_invalid_database_offset_base(metadata_start))?;
+        let metadata = match Metadata::deserialize(&mut type_decoder) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                // Keep the original error unless we can identify an unsupported version.
+                if let Ok(Some(major)) =
+                    decoder::Decoder::for_metadata(metadata_bytes).metadata_major_version()
+                {
+                    validate_major_version(major)?;
+                }
+                return Err(error.with_invalid_database_offset_base(metadata_start));
+            }
+        };
         validate_metadata_for_reader(&metadata)?;
 
         let search_tree_size =
@@ -922,13 +932,17 @@ fn validate_record_size(record_size: u16) -> Result<(), MaxMindDbError> {
     }
 }
 
-fn validate_metadata_for_reader(metadata: &Metadata) -> Result<(), MaxMindDbError> {
-    if metadata.binary_format_major_version != 2 {
+fn validate_major_version(major: u16) -> Result<(), MaxMindDbError> {
+    if major != 2 {
         return Err(MaxMindDbError::invalid_database(format!(
-            "binary_format_major_version - Expected: 2 Actual: {}",
-            metadata.binary_format_major_version
+            "binary_format_major_version - Expected: 2 Actual: {major}"
         )));
     }
+    Ok(())
+}
+
+fn validate_metadata_for_reader(metadata: &Metadata) -> Result<(), MaxMindDbError> {
+    validate_major_version(metadata.binary_format_major_version)?;
     // Minor format versions are intended to be forward-compatible.
     if metadata.ip_version != 4 && metadata.ip_version != 6 {
         return Err(MaxMindDbError::invalid_database(format!(
