@@ -40,6 +40,10 @@
   Serde could read an integer key as a struct field index.
 - The reader now rejects an extended type byte of zero. Previously, it
   read the value as a map.
+- The decoder now restores its position after a failed pointer read.
+  Previously, a Serde visitor could get an inflated count from
+  `size_hint()`. With debug assertions or overflow checks enabled, the
+  call could panic.
 - If a search uses every address bit without reaching a leaf, `lookup()`
   now returns `InvalidDatabase` instead of reporting a miss. `networks()`
   and `within()` report the error once and stop. Previously, a cycle
