@@ -17,7 +17,7 @@ use crate::error::MaxMindDbError;
 
 mod key;
 mod verification;
-use key::{CachedKey, KeyDeserializer};
+use key::KeyKind;
 pub(crate) use verification::VerificationState;
 
 // MaxMind DB type constants
@@ -44,9 +44,9 @@ const RAW_STRINGS_NEWTYPE: &str = "$maxminddb::raw_strings";
 /// Decoding recurses once per level. An unoptimized build gives every local
 /// of an inlined callee its own stack slot, so the `inline(always)` header
 /// and scalar helpers made each level take about 5 KiB there, and 512 levels
-/// overflowed a 2 MiB thread stack. Builds with debug assertions mark three of
-/// them only `#[inline]`: the header reader, the pointer decoder, and the
-/// dynamic value decoder. An unoptimized build does not inline a hint, and an
+/// overflowed a 2 MiB thread stack. Builds with debug assertions use
+/// `#[inline]` for the header and key readers and the pointer and dynamic
+/// value decoders. An unoptimized build does not inline a hint, and an
 /// optimized one with debug assertions, such as a fuzz build, still may. Rust
 /// has no `cfg` for the optimization level, and debug assertions are on in
 /// Cargo's unoptimized profiles and off in its optimized ones, so release
@@ -87,32 +87,6 @@ const METADATA_MASK: u32 = 1 << 28;
 /// Skipping is recursive and can be reached by corrupt data that callers did
 /// not explicitly request, so keep the limit below small default thread stacks.
 const MAXIMUM_SKIPPED_DATA_STRUCTURE_DEPTH: u16 = 128;
-
-/// Whether a type is a known data type that is not valid as a map key. A key
-/// of any other type, apart from a string or a pointer, has a type this
-/// decoder doesn't know.
-fn is_known_non_key_type(type_num: usize) -> bool {
-    matches!(type_num, TYPE_DOUBLE..=TYPE_ARRAY | TYPE_BOOL | TYPE_FLOAT)
-}
-
-#[cfg(not(feature = "unsafe-str-decode"))]
-#[inline]
-fn is_ascii(bytes: &[u8]) -> bool {
-    // Overlapping word reads cover short strings without a byte-by-byte tail.
-    match bytes.len() {
-        4..=7 => {
-            let first = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
-            let last = u32::from_ne_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
-            (first | last) & 0x8080_8080 == 0
-        }
-        8..=16 => {
-            let first = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-            let last = u64::from_ne_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
-            (first | last) & 0x8080_8080_8080_8080 == 0
-        }
-        _ => bytes.is_ascii(),
-    }
-}
 
 macro_rules! decode_int_like {
     ($name:ident, $ty:ty, $max_size:expr, $label:literal, $zero:expr) => {
@@ -231,6 +205,29 @@ impl<'de> Decoder<'de> {
         decoder
     }
 
+    /// Look for the major version after metadata decoding fails. A newer
+    /// format may put an unfamiliar value before the version field.
+    pub(crate) fn metadata_major_version(&mut self) -> DecodeResult<Option<u16>> {
+        let (entries, kind) = self.consume_container_header()?;
+        if kind != TYPE_MAP {
+            return Ok(None);
+        }
+        for _ in 0..entries {
+            if self.read_str_as_bytes()? == b"binary_format_major_version" {
+                return serde::Deserialize::deserialize(self).map(Some);
+            }
+            let (size, kind) = self.size_and_type()?;
+            if is_known_type(kind) {
+                self.skip_value_inner(size, kind, 0)?;
+            } else {
+                // Only for this diagnostic, treat an unsupported type's
+                // size as its byte length. This includes types 12 and 13.
+                self.skip_bytes(size, "metadata value")?;
+            }
+        }
+        Ok(None)
+    }
+
     /// Creates a decoder that reads no further than `limit`.
     ///
     /// # Panics
@@ -260,13 +257,18 @@ impl<'de> Decoder<'de> {
     /// Check and increment depth, returning error if limit exceeded.
     #[inline]
     fn enter_nested(&mut self) -> DecodeResult<()> {
-        if self.state & DEPTH_MASK >= u32::from(MAXIMUM_DATA_STRUCTURE_DEPTH) {
+        if self.at_depth_limit() {
             return Err(self.invalid_db_error(
                 "exceeded maximum data structure depth; database is likely corrupt",
             ));
         }
         self.state += 1;
         Ok(())
+    }
+
+    #[inline]
+    fn at_depth_limit(&self) -> bool {
+        self.state & DEPTH_MASK >= u32::from(MAXIMUM_DATA_STRUCTURE_DEPTH)
     }
 
     /// Decrement depth when exiting a nested structure.
@@ -346,55 +348,6 @@ impl<'de> Decoder<'de> {
     #[inline(never)]
     fn count_long_identifier_payload(&mut self, size: usize) -> DecodeResult<()> {
         self.count_payload(size - MAXIMUM_UNCHARGED_IDENTIFIER_BYTES)
-    }
-
-    /// Charges a string or bytes value at the current position without
-    /// consuming it. Dynamically shaped maps use this for keys because a raw
-    /// identifier visitor may copy them without requesting a string decode.
-    /// Retains complete string bytes for identifier visitors to reuse.
-    #[inline]
-    fn count_payload_at_current(&mut self) -> DecodeResult<(bool, Option<CachedKey<'de>>)> {
-        let saved_ptr = self.current_ptr;
-        let result = self.count_payload_at_current_inner();
-        self.current_ptr = saved_ptr;
-        result
-    }
-
-    // Inline the parsing body so callers that do not use raw identifiers can
-    // eliminate the cached bytes and continuation. Keep cursor restoration in
-    // the outer method so it also runs when parsing fails.
-    #[inline(always)]
-    fn count_payload_at_current_inner(&mut self) -> DecodeResult<(bool, Option<CachedKey<'de>>)> {
-        let (mut size, mut type_num) = self.size_and_type()?;
-        let mut continuation = None;
-        if type_num == TYPE_POINTER {
-            let target = self.decode_pointer(size);
-            continuation = Some(self.current_ptr);
-            self.current_ptr = target;
-            (size, type_num) = self.size_and_type()?;
-            if type_num == TYPE_POINTER {
-                return Err(self.invalid_db_error("pointer points to another pointer"));
-            }
-        }
-        if type_num == TYPE_STRING || type_num == TYPE_BYTES {
-            self.count_payload(size)?;
-            // Cache only complete string payloads. Leave malformed lengths
-            // to the requested Serde entry point so its errors and cursor
-            // restoration remain unchanged.
-            let cached = if type_num == TYPE_STRING {
-                self.current_ptr
-                    .checked_add(size)
-                    .filter(|&end| end <= self.limit)
-                    .map(|end| CachedKey {
-                        bytes: self.slice(self.current_ptr, end),
-                        continuation: continuation.unwrap_or(end),
-                    })
-            } else {
-                None
-            };
-            return Ok((true, cached));
-        }
-        Ok((false, None))
     }
 
     // The error constructors below are cold and never inlined. This keeps
@@ -523,11 +476,20 @@ impl<'de> Decoder<'de> {
         let mut type_num = usize::from(ctrl_byte >> 5);
         // Extended type: type 0 means read next byte for actual type
         if type_num == TYPE_EXTENDED {
-            // Widen before adding so malformed bytes cannot overflow.
-            type_num = usize::from(self.eat_byte()?) + TYPE_MAP;
+            type_num = self.extended_type()?;
         }
         self.size_from_ctrl_byte(ctrl_byte, type_num)
             .map(|size| (size, type_num))
+    }
+
+    #[inline]
+    fn extended_type(&mut self) -> DecodeResult<usize> {
+        let byte = self.eat_byte()?;
+        if byte == 0 {
+            return Err(self.invalid_db_error("invalid extended type byte 0"));
+        }
+        // Extended types start at 8. Widen before adding to avoid overflow.
+        Ok(usize::from(byte) + TYPE_MAP)
     }
 
     fn decode_any<V: Visitor<'de>>(&mut self, visitor: V) -> DecodeResult<V::Value> {
@@ -541,8 +503,10 @@ impl<'de> Decoder<'de> {
     ) -> DecodeResult<V::Value> {
         match self.decode_any_value::<RAW_STRINGS>()? {
             Value::Any { prev_ptr } => {
-                // Pointer dereference - track depth
-                self.enter_nested()?;
+                if let Err(error) = self.enter_nested() {
+                    self.current_ptr = prev_ptr;
+                    return Err(error);
+                }
                 let res = self.decode_any_impl::<RAW_STRINGS, V>(visitor);
                 self.exit_nested();
                 self.current_ptr = prev_ptr;
@@ -760,9 +724,17 @@ impl<'de> Decoder<'de> {
     #[cfg_attr(debug_assertions, inline)]
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn decode_pointer(&mut self, size: usize) -> usize {
-        let pointer_size = ((size >> 3) & 0x3) + 1;
+        // The five control bits are SSVVV. For a one-byte pointer, SS is
+        // zero and VVV holds the high three bits of the target offset.
+        debug_assert!(size < 32);
+        let pointer_size = (size >> 3) + 1;
         let p = self.current_ptr;
         let limit = self.limit;
+        if pointer_size == 1 && p < limit {
+            self.current_ptr = p + 1;
+            return (size << 8) | usize::from(self.buf[p]);
+        }
+
         let new_offset = match p.checked_add(pointer_size) {
             Some(offset) if offset <= limit => offset,
             _ => {
@@ -776,7 +748,6 @@ impl<'de> Decoder<'de> {
         self.current_ptr = new_offset;
 
         match pointer_size {
-            1 => ((size & 0x7) << 8) | usize::from(pointer_bytes[0]),
             2 => {
                 (((size & 0x7) << 16)
                     | (usize::from(pointer_bytes[0]) << 8)
@@ -799,42 +770,12 @@ impl<'de> Decoder<'de> {
         }
     }
 
-    #[cfg(feature = "unsafe-str-decode")]
     #[inline(always)]
     fn decode_string(&mut self, size: usize) -> DecodeResult<&'de str> {
-        use std::str::from_utf8_unchecked;
-
         let new_offset = self.checked_offset(size, "string")?;
         let bytes = self.slice(self.current_ptr, new_offset);
         self.current_ptr = new_offset;
-        // SAFETY:
-        // A corrupt maxminddb will cause undefined behaviour.
-        // If the caller has verified the integrity of their database and trusts their upstream
-        // provider, they can opt-into the performance gains provided by this unsafe function via
-        // the `unsafe-str-decode` feature flag.
-        let v = unsafe { from_utf8_unchecked(bytes) };
-        Ok(v)
-    }
-
-    #[cfg(not(feature = "unsafe-str-decode"))]
-    #[inline(always)]
-    fn decode_string(&mut self, size: usize) -> DecodeResult<&'de str> {
-        use std::str::from_utf8;
-        use std::str::from_utf8_unchecked;
-
-        let new_offset = self.checked_offset(size, "string")?;
-        let bytes = self.slice(self.current_ptr, new_offset);
-        self.current_ptr = new_offset;
-        if is_ascii(bytes) {
-            // ASCII is valid UTF-8, so this avoids the full validator fast path.
-            // SAFETY: `is_ascii()` guarantees UTF-8 validity.
-            let v = unsafe { from_utf8_unchecked(bytes) };
-            return Ok(v);
-        }
-        match from_utf8(bytes) {
-            Ok(v) => Ok(v),
-            Err(_) => Err(self.invalid_db_error("invalid UTF-8 in string")),
-        }
+        string_from_bytes(bytes).ok_or_else(|| self.invalid_db_error("invalid UTF-8 in string"))
     }
 
     // ========== Navigation methods for path decoding and verification ==========
@@ -843,9 +784,9 @@ impl<'de> Decoder<'de> {
     /// Returns (size, type_num) and restores the position.
     pub(crate) fn peek_type(&mut self) -> DecodeResult<(usize, usize)> {
         let saved_ptr = self.current_ptr;
-        let result = self.size_and_type_following_pointers()?;
+        let result = self.size_and_type_following_pointers();
         self.current_ptr = saved_ptr;
-        Ok(result)
+        result
     }
 
     /// Consumes a map or array header in one pass, following a pointer if needed.
@@ -944,69 +885,80 @@ impl<'de> Decoder<'de> {
         Ok(bytes)
     }
 
-    /// Reads a string's bytes directly, following pointers if needed.
-    /// Does NOT validate UTF-8.
+    /// Read a key for path navigation or a dynamic map. Charge the full
+    /// payload even if the caller only compares or ignores the bytes.
     #[inline]
     pub(crate) fn read_str_as_bytes(&mut self) -> DecodeResult<&'de [u8]> {
-        // Keys are strings, optionally behind one pointer. Handle those
-        // headers directly, including extended lengths, without retrying a
-        // general decode for valid inline strings or wider pointers.
-        let offset = self.current_ptr;
+        self.read_key_bytes(KeyKind::Dynamic)
+    }
+
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn read_key_bytes(&mut self, kind: KeyKind) -> DecodeResult<&'de [u8]> {
         let ctrl = self.eat_byte()?;
         match usize::from(ctrl >> 5) {
-            TYPE_STRING => {
-                let size = self.size_from_ctrl_byte(ctrl, TYPE_STRING)?;
-                self.count_payload(size)?;
-                return self.read_string_bytes(size);
-            }
+            TYPE_STRING => self.read_key_payload(ctrl, kind),
             TYPE_POINTER => {
                 let target = self.decode_pointer(usize::from(ctrl & 0x1f));
                 let continuation = self.current_ptr;
                 self.current_ptr = target;
-                let ctrl = self.eat_byte()?;
-                if usize::from(ctrl >> 5) == TYPE_STRING {
-                    let size = self.size_from_ctrl_byte(ctrl, TYPE_STRING)?;
-                    let result = self
-                        .count_payload(size)
-                        .and_then(|()| self.read_string_bytes(size));
-                    self.current_ptr = continuation;
-                    return result;
-                }
-            }
-            _ => {}
-        }
-        self.current_ptr = offset;
-        self.read_str_as_bytes_slow()
-    }
-
-    // Preserve the general parser's error details and cursor behavior for
-    // unexpected types. Tests also use this as a reference for valid keys.
-    #[cold]
-    fn read_str_as_bytes_slow(&mut self) -> DecodeResult<&'de [u8]> {
-        let (size, type_num) = self.size_and_type()?;
-        match type_num {
-            TYPE_POINTER => {
-                let new_ptr = self.decode_pointer(size);
-                let saved_ptr = self.current_ptr;
-                self.current_ptr = new_ptr;
-                let (size, type_num) = self.size_and_type()?;
-                let result = if type_num == TYPE_POINTER {
-                    Err(self.invalid_db_error("pointer points to another pointer"))
-                } else if type_num == TYPE_STRING {
-                    self.count_payload(size)
-                        .and_then(|()| self.read_string_bytes(size))
-                } else {
-                    Err(self.invalid_db_error(&format!("expected string, got type {type_num}")))
+                let result = match self.eat_byte() {
+                    Ok(ctrl) if usize::from(ctrl >> 5) == TYPE_STRING => {
+                        self.read_key_payload(ctrl, kind)
+                    }
+                    Ok(_) => Err(self.map_key_target_error(target, continuation)),
+                    Err(error) => Err(error),
                 };
-                self.current_ptr = saved_ptr;
+                self.current_ptr = continuation;
                 result
             }
-            TYPE_STRING => {
-                self.count_payload(size)?;
-                self.read_string_bytes(size)
-            }
-            _ => Err(self.invalid_db_error(&format!("expected string, got type {type_num}"))),
+            type_num => Err(self.map_key_ctrl_error(type_num)),
         }
+    }
+
+    #[inline(always)]
+    fn read_key_payload(&mut self, ctrl: u8, kind: KeyKind) -> DecodeResult<&'de [u8]> {
+        let size = self.size_from_ctrl_byte(ctrl, TYPE_STRING)?;
+        if kind != KeyKind::Dynamic {
+            self.count_identifier_payload(size)?;
+        } else {
+            self.count_payload(size)?;
+        }
+        let bytes = self.read_string_bytes(size)?;
+        // A catch-all variant must not hide a malformed name.
+        if kind == KeyKind::Variant && !is_ascii(bytes) && std::str::from_utf8(bytes).is_err() {
+            return Err(self.invalid_db_error("invalid UTF-8 in enum name"));
+        }
+        Ok(bytes)
+    }
+
+    // Use the general header parser as the reference for key decoding.
+    #[cfg(test)]
+    fn read_reference_key(&mut self) -> DecodeResult<&'de [u8]> {
+        let kind = usize::from(self.eat_byte()? >> 5);
+        if kind != TYPE_POINTER && kind != TYPE_STRING {
+            return Err(self.map_key_ctrl_error(kind));
+        }
+        self.current_ptr -= 1;
+        let (size, kind) = self.size_and_type()?;
+        if kind == TYPE_STRING {
+            self.count_payload(size)?;
+            return self.read_string_bytes(size);
+        }
+        let target = self.decode_pointer(size);
+        let continuation = self.current_ptr;
+        self.current_ptr = target;
+        let result = (|| {
+            if usize::from(self.eat_byte()? >> 5) != TYPE_STRING {
+                return Err(self.map_key_target_error(target, continuation));
+            }
+            self.current_ptr = target;
+            let (size, _) = self.size_and_type()?;
+            self.count_payload(size)?;
+            self.read_string_bytes(size)
+        })();
+        self.current_ptr = continuation;
+        result
     }
 
     /// Fast-path identifier decoding:
@@ -1026,28 +978,23 @@ impl<'de> Decoder<'de> {
                 let new_ptr = self.decode_pointer(size);
                 let after_pointer = self.current_ptr;
                 self.current_ptr = new_ptr;
-                let (inner_size, inner_type) = self.size_and_type()?;
-                let result = if inner_type == TYPE_POINTER {
-                    Err(self.invalid_db_error("pointer points to another pointer"))
-                } else if inner_type == TYPE_STRING {
-                    let payload_result = self.count_identifier_payload(inner_size);
-                    match payload_result {
-                        Ok(()) => self.read_string_bytes(inner_size).map(Some),
-                        Err(error) => Err(error),
+                let result = match self.size_and_type() {
+                    Ok((_, TYPE_POINTER)) => {
+                        Err(self.invalid_db_error("pointer points to another pointer"))
                     }
-                } else {
-                    Ok(None)
+                    Ok((size, TYPE_STRING)) => self
+                        .count_identifier_payload(size)
+                        .and_then(|()| self.read_string_bytes(size))
+                        .map(Some),
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(error),
                 };
-                // decode_pointer(size) temporarily dereferences by moving current_ptr
-                // to new_ptr; after size_and_type/read_string_bytes on the pointed
-                // value, restoring current_ptr = after_pointer resumes parsing right
-                // after the original pointer bytes. When result is Ok(None), also
-                // reset current_ptr = saved_ptr so the non-string identifier can be
-                // parsed normally by the caller without consuming the pointer token.
-                self.current_ptr = after_pointer;
-                if matches!(result, Ok(None)) {
-                    self.current_ptr = saved_ptr;
-                }
+                // The caller retries a non-string with the general decoder.
+                self.current_ptr = if matches!(result, Ok(None)) {
+                    saved_ptr
+                } else {
+                    after_pointer
+                };
                 result
             }
             _ => {
@@ -1340,7 +1287,7 @@ impl<'de> Decoder<'de> {
         self.current_ptr = target;
         let error = match self.target_type() {
             Ok(TYPE_POINTER) => self.invalid_db_error("pointer points to another pointer"),
-            Ok(type_num) if is_known_non_key_type(type_num) => {
+            Ok(type_num) if is_known_type(type_num) => {
                 self.current_ptr = continuation;
                 self.map_key_type_error(type_num)
             }
@@ -1365,7 +1312,7 @@ impl<'de> Decoder<'de> {
     fn target_type(&mut self) -> DecodeResult<usize> {
         let type_num = usize::from(self.eat_byte()? >> 5);
         if type_num == TYPE_EXTENDED {
-            return Ok(usize::from(self.eat_byte()?) + TYPE_MAP);
+            return self.extended_type();
         }
         Ok(type_num)
     }
@@ -1378,8 +1325,8 @@ impl<'de> Decoder<'de> {
         if type_num != TYPE_EXTENDED {
             return self.map_key_type_error(type_num);
         }
-        match self.eat_byte() {
-            Ok(byte) => self.map_key_type_error(usize::from(byte) + TYPE_MAP),
+        match self.extended_type() {
+            Ok(kind) => self.map_key_type_error(kind),
             Err(error) => error,
         }
     }
@@ -1390,7 +1337,7 @@ impl<'de> Decoder<'de> {
         // Strings are valid keys, and pointer keys take their own path, so
         // neither type reaches this function.
         debug_assert!(type_num != TYPE_STRING && type_num != TYPE_POINTER);
-        if is_known_non_key_type(type_num) {
+        if is_known_type(type_num) {
             self.invalid_db_error(&format!("expected string map key, got type {type_num}"))
         } else {
             // Match the skip path's error for types this decoder doesn't know.
@@ -1458,39 +1405,41 @@ impl<'de> Decoder<'de> {
     }
 }
 
+fn is_known_type(type_num: usize) -> bool {
+    matches!(type_num, TYPE_POINTER..=TYPE_ARRAY | TYPE_BOOL | TYPE_FLOAT)
+}
+
 // Keep successful scalar and visitor results small by boxing the error.
 // Public reader methods return the original error after decoding finishes.
 pub(crate) type DecoderError = Box<MaxMindDbError>;
 
 pub type DecodeResult<T> = Result<T, DecoderError>;
 
-/// Deserializes any MaxMind DB value while exposing strings as raw bytes.
+/// Exposes a MaxMind DB string as borrowed bytes without checking UTF-8.
 ///
-/// This helper is intended for format adapters that validate strings while
-/// converting them to another runtime's native string type. MMDB string values
-/// are delivered to [`Visitor::visit_newtype_struct`], which the adapter's
-/// visitor must implement. Its nested deserializer answers every
-/// `deserialize_*` call with [`Visitor::visit_borrowed_bytes`]; calling
-/// [`Deserializer::deserialize_bytes`] is the conventional choice. Genuine
-/// MMDB byte values continue to be delivered directly to
-/// [`Visitor::visit_borrowed_bytes`], so callers can distinguish the two
-/// types. Values decoded through this helper share the operation's expansion
-/// budget.
+/// Use this in a language binding that validates UTF-8 while constructing
+/// a string in another runtime. The adapter must reject invalid sequences
+/// if the target runtime would silently replace them. This helper never
+/// constructs a Rust `str` from unvalidated bytes.
 ///
-/// Callers decoding nested maps or arrays should invoke this helper again from
-/// the [`DeserializeSeed`] used for each nested value. Map keys can be read as
-/// unvalidated bytes with [`Deserializer::deserialize_identifier`]. Raw-string
-/// mode applies only to the value for which this helper is invoked. Nested
-/// values decoded without re-invoking it silently use normal string decoding,
-/// including the `unsafe-str-decode` behavior when that feature is enabled.
-/// Pointers are followed transparently and preserve the selected mode.
+/// # Distinguishing strings from byte strings
 ///
-/// This function has its special effect only with this crate's deserializer;
-/// other Serde deserializers may treat the request as an ordinary newtype
-/// struct. The adapter is responsible for ensuring strict UTF-8 validation if
-/// malformed database strings must remain errors, as some runtimes replace
-/// invalid sequences instead. Unlike the `unsafe-str-decode` feature, this
-/// function itself never constructs an unvalidated Rust `str`.
+/// For a string, implement [`Visitor::visit_newtype_struct`] and call
+/// [`Deserializer::deserialize_bytes`] on the nested deserializer. It calls
+/// [`Visitor::visit_borrowed_bytes`] for any `deserialize_*` method.
+/// For a MaxMind DB bytes value, the outer visitor receives
+/// [`Visitor::visit_borrowed_bytes`] directly.
+///
+/// # Nested values
+///
+/// Call this helper again from the [`DeserializeSeed`] for each map value
+/// or array element. Otherwise, nested strings use the usual Rust string
+/// decoder, including `unsafe-str-decode` if enabled. To read map keys as
+/// unvalidated bytes, use [`Deserializer::deserialize_identifier`].
+///
+/// Pointers preserve the selected mode. All values share the limits of
+/// the enclosing [`crate::LookupResult::decode()`] operation. Other Serde
+/// deserializers may treat the request as an ordinary newtype struct.
 pub fn deserialize_any_with_raw_strings<'de, D, V>(
     deserializer: D,
     visitor: V,
@@ -1688,29 +1637,38 @@ impl<'de: 'a, 'a> de::Deserializer<'de> for &'a mut Decoder<'de> {
         V: Visitor<'de>,
     {
         self.activate_budget();
-        // MMDB has no enum type. Accept the externally tagged forms that the
-        // format can express: a map with a single entry maps a variant name
-        // to its payload, and any other value names a unit variant. The
-        // variant visitor decides which other values it accepts, such as a
-        // string name or an integer index.
-        let (_, type_num) = self.peek_type()?;
-        match type_num {
-            TYPE_MAP => {
-                self.decode_direct(TYPE_MAP, "map", |de, size| {
-                    if size != 1 {
-                        return Err(de.decode_error(&format!(
-                            "expected a single-entry map for an enum variant, got a map with {size} entries"
-                        )));
-                    }
-                    de.reserve_container_values(size, TYPE_MAP)?;
-                    de.enter_nested()?;
-                    let res = visitor.visit_enum(MapVariantAccess { de });
-                    de.exit_nested();
-                    res
-                })
-            }
-            _ => visitor.visit_enum(UnitVariantAccess { de: self }),
+        // Only a single-entry map can carry a payload. An inline string
+        // names a unit variant, so let the seed read its length once.
+        // For other encodings, peek through any pointer to check for a map.
+        let inline_string = self.current_ptr < self.limit
+            && usize::from(self.buf[self.current_ptr] >> 5) == TYPE_STRING;
+        let kind = if inline_string {
+            TYPE_STRING
+        } else {
+            self.peek_type()?.1
+        };
+        if kind == TYPE_BYTES {
+            return Err(self.decode_error("expected a string or an index for a unit variant"));
         }
+        if kind != TYPE_MAP {
+            return visitor.visit_enum(UnitVariantAccess {
+                de: self,
+                is_name: kind == TYPE_STRING,
+            });
+        }
+
+        self.decode_direct(TYPE_MAP, "map", |de, size| {
+            if size != 1 {
+                return Err(de.decode_error(&format!(
+                    "expected a single-entry map for an enum variant, got a map with {size} entries"
+                )));
+            }
+            de.reserve_container_values(size, TYPE_MAP)?;
+            de.enter_nested()?;
+            let res = visitor.visit_enum(MapVariantAccess { de });
+            de.exit_nested();
+            res
+        })
     }
 
     fn deserialize_identifier<V>(self, visitor: V) -> DecodeResult<V::Value>
@@ -1816,6 +1774,7 @@ impl<'de, const BUDGETED: bool> MapAccess<'de> for MapAccessor<'_, 'de, BUDGETED
         Some((self.count / 2).min((self.de.limit - self.de.current_ptr) / 2))
     }
 
+    #[inline]
     fn next_key_seed<K>(&mut self, seed: K) -> DecodeResult<Option<K::Value>>
     where
         K: DeserializeSeed<'de>,
@@ -1831,30 +1790,12 @@ impl<'de, const BUDGETED: bool> MapAccess<'de> for MapAccessor<'_, 'de, BUDGETED
         }
         self.count -= 1;
 
-        if BUDGETED {
-            let payload_remaining_before = self.de.payload_remaining;
-            let (payload_precharged, cached) = self.de.count_payload_at_current()?;
-            let payload_remaining_after = self.de.payload_remaining;
-
-            // Let the seed perform its ordinary payload charge, while retaining
-            // the precharge if an identifier visitor does not request one. This
-            // avoids disabling a budget that deserialize_any can reactivate and
-            // keeps the ordinary payload counter free of a map-key-only branch.
-            self.de.payload_remaining = payload_remaining_before;
-            let result = seed
-                .deserialize(KeyDeserializer {
-                    decoder: self.de,
-                    cached,
-                })
-                .map(Some);
-            if payload_precharged {
-                self.de.payload_remaining = self.de.payload_remaining.min(payload_remaining_after);
-            }
-            return result;
-        }
-
-        // Deserialize a map key.
-        seed.deserialize(&mut *self.de).map(Some)
+        let kind = if BUDGETED {
+            KeyKind::Dynamic
+        } else {
+            KeyKind::Typed
+        };
+        self.de.deserialize_key(kind, seed).map(Some)
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> DecodeResult<V::Value>
@@ -1876,6 +1817,7 @@ impl<'de, const BUDGETED: bool> MapAccess<'de> for MapAccessor<'_, 'de, BUDGETED
 /// Only unit variants can be encoded this way; there is no payload to read.
 struct UnitVariantAccess<'a, 'de: 'a> {
     de: &'a mut Decoder<'de>,
+    is_name: bool,
 }
 
 impl<'de> de::EnumAccess<'de> for UnitVariantAccess<'_, 'de> {
@@ -1886,7 +1828,11 @@ impl<'de> de::EnumAccess<'de> for UnitVariantAccess<'_, 'de> {
     where
         V: DeserializeSeed<'de>,
     {
-        let variant = seed.deserialize(&mut *self.de)?;
+        let variant = if self.is_name {
+            self.de.deserialize_key(KeyKind::Variant, seed)?
+        } else {
+            seed.deserialize(&mut *self.de)?
+        };
         Ok((variant, self))
     }
 }
@@ -1949,7 +1895,7 @@ impl<'de> de::EnumAccess<'de> for MapVariantAccess<'_, 'de> {
     where
         V: DeserializeSeed<'de>,
     {
-        let variant = seed.deserialize(&mut *self.de)?;
+        let variant = self.de.deserialize_key(KeyKind::Variant, seed)?;
         Ok((variant, self))
     }
 }
@@ -1987,6 +1933,34 @@ impl<'de> de::VariantAccess<'de> for MapVariantAccess<'_, 'de> {
         V: Visitor<'de>,
     {
         de::Deserializer::deserialize_map(&mut *self.de, visitor)
+    }
+}
+
+#[inline(always)]
+fn string_from_bytes(bytes: &[u8]) -> Option<&str> {
+    if cfg!(feature = "unsafe-str-decode") || is_ascii(bytes) {
+        // SAFETY: ASCII is valid UTF-8. With unsafe-str-decode, the caller
+        // must ensure that all strings in the database are valid UTF-8.
+        return Some(unsafe { std::str::from_utf8_unchecked(bytes) });
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+#[inline]
+fn is_ascii(bytes: &[u8]) -> bool {
+    // Overlapping word reads cover short strings without a byte-by-byte tail.
+    match bytes.len() {
+        4..=7 => {
+            let first = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            let last = u32::from_ne_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+            (first | last) & 0x8080_8080 == 0
+        }
+        8..=16 => {
+            let first = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            let last = u64::from_ne_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+            (first | last) & 0x8080_8080_8080_8080 == 0
+        }
+        _ => bytes.is_ascii(),
     }
 }
 
@@ -2259,7 +2233,7 @@ mod tests {
     #[test]
     fn raw_string_mode_recurses_through_maps() {
         let encoded = [
-            0x02, 0x00, // map with two entries
+            0xe2, // map with two entries
             0x44, b't', b'e', b'x', b't', // "text"
             0x41, 0xff, // invalid UTF-8 string value
             0x44, b'b', b'l', b'o', b'b', // "blob"
@@ -2304,9 +2278,9 @@ mod tests {
     #[test]
     fn raw_string_mode_restores_pointer_continuation_in_maps() {
         let encoded = [
-            0x02, 0x00, // map with two entries
+            0xe2, // map with two entries
             0x41, b'a', // "a"
-            0x20, 0x0a, // pointer to the string at offset ten
+            0x20, 0x09, // pointer to the string at offset nine
             0x41, b'b', // "b"
             0x41, b'y', // "y"
             0x41, b'x', // pointed-to string "x"
@@ -2326,7 +2300,7 @@ mod tests {
 
     #[test]
     fn raw_string_mode_decodes_all_scalar_types() {
-        let mut encoded = vec![0x08, 0x00]; // map with eight entries
+        let mut encoded = vec![0xe8]; // map with eight entries
 
         encoded.extend_from_slice(&[0x41, b'd', 0x68]);
         encoded.extend_from_slice(&1.5_f64.to_be_bytes());
@@ -2379,6 +2353,19 @@ mod tests {
     }
 
     #[test]
+    fn extended_type_zero_is_not_a_map() {
+        let msg = "invalid extended type byte 0";
+        for buf in [&[0, 0][..], &[0xe1, 0, 0, 0x40]] {
+            assert_invalid_database(verify_buffer(buf, &[0]), msg);
+            assert_invalid_database(Decoder::new(buf, 0).skip_value(), msg);
+        }
+        // Only verification follows the skipped key pointer.
+        let buf = &[0xe1, 0x20, 4, 0x40, 0, 0];
+        assert_invalid_database(verify_buffer(buf, &[0]), msg);
+        Decoder::new(buf, 0).skip_value().unwrap();
+    }
+
+    #[test]
     fn malformed_extended_types_return_errors_instead_of_overflowing() {
         for extended_type in 249..=u8::MAX {
             let encoded = [0x00, extended_type];
@@ -2424,7 +2411,7 @@ mod tests {
         }
 
         let encoded = [
-            0x01, 0x00, // map with one entry
+            0xe1, // map with one entry
             0x41, b'k', // "k"
             0x45, b'h', b'e', b'l', b'l', b'o', // "hello"
         ];
@@ -2632,19 +2619,18 @@ mod tests {
                 0xa1, 99, // offset 17
             ];
 
-            // Map keys go through try_read_identifier_bytes, and the unknown
-            // field "x" goes through skip_value.
+            // Read the key and skip the unknown field "x".
             let mut decoder = Decoder::new(&buf, 0);
             assert_eq!(Record::deserialize(&mut decoder).unwrap().a, 42);
             assert_eq!(decoder.offset(), 15);
 
             let mut decoder = Decoder::new(&buf, 1);
-            let (charged, cached) = decoder.count_payload_at_current().unwrap();
-            assert!(charged);
-            let cached = cached.unwrap();
-            assert_eq!(cached.bytes, b"a");
-            assert_eq!(cached.continuation, 6);
-            assert_eq!(decoder.offset(), 1);
+            let mut map = super::MapAccessor::<true> {
+                de: &mut decoder,
+                count: 2,
+            };
+            assert_eq!(map.next_key_seed(RawIdentifierSeed).unwrap().unwrap(), b"a");
+            assert_eq!(decoder.offset(), 6);
 
             let mut decoder = Decoder::new(&buf, 0);
             decoder
@@ -2697,9 +2683,7 @@ mod tests {
             fast.payload_remaining = remaining;
             general.payload_remaining = remaining;
             let actual = fast.read_str_as_bytes().map_err(|e| format!("{e:?}"));
-            let expected = general
-                .read_str_as_bytes_slow()
-                .map_err(|e| format!("{e:?}"));
+            let expected = general.read_reference_key().map_err(|e| format!("{e:?}"));
             assert_eq!(
                 actual, expected,
                 "start={start}, limit={limit}, remaining={remaining}, budgeted={budgeted}"
@@ -2968,6 +2952,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn failed_enum_peek_restores_the_cursor() {
+        let mut decoder = Decoder::new(&[0x20, 99], 0);
+        let mut seq = super::ArrayAccess {
+            de: &mut decoder,
+            count: 2,
+        };
+        assert!(seq.next_element::<DataEnum>().is_err());
+        assert_eq!(seq.size_hint(), Some(1));
+        assert_eq!(decoder.offset(), 0);
+    }
+
+    #[test]
+    fn failed_identifier_pointer_resumes_after_the_pointer() {
+        let mut decoder = Decoder::new(&[0x20, 99, 0xa1, 42], 0);
+        assert!(RawIdentifierSeed.deserialize(&mut decoder).is_err());
+        assert_eq!(u16::deserialize(&mut decoder).unwrap(), 42);
+    }
+
+    #[test]
+    fn failed_pointer_at_depth_limit_restores_the_cursor() {
+        let mut decoder = Decoder::new(&[0x20, 99, 0xa1, 42], 0);
+        decoder.state = u32::from(super::MAXIMUM_DATA_STRUCTURE_DEPTH);
+        assert!(serde_json::Value::deserialize(&mut decoder).is_err());
+        assert_eq!(decoder.offset(), 2);
     }
 
     #[test]
@@ -3331,7 +3342,7 @@ mod tests {
             .contains("maximum size of data structure string and bytes"));
     }
 
-    fn compare_cached_key<'de, K>(
+    fn compare_dynamic_key<'de, K>(
         buf: &'de [u8],
         start: usize,
         limit: usize,
@@ -3341,29 +3352,28 @@ mod tests {
         K: DeserializeSeed<'de> + Copy,
         K::Value: fmt::Debug + PartialEq,
     {
-        let mut cached = Decoder::new_with_limit(buf, start, limit);
+        let mut decoder = Decoder::new_with_limit(buf, start, limit);
         let mut original = Decoder::new_with_limit(buf, start, limit);
-        for decoder in [&mut cached, &mut original] {
-            decoder.activate_budget();
-            decoder.payload_remaining = remaining;
+        for de in [&mut decoder, &mut original] {
+            de.activate_budget();
+            de.payload_remaining = remaining;
         }
 
         let actual = super::MapAccessor::<true> {
-            de: &mut cached,
+            de: &mut decoder,
             count: 2,
         }
         .next_key_seed(seed)
         .map_err(|error| format!("{error:?}"));
-        // Reference the previous map-key algorithm: precharge, decode from the
-        // original cursor, then retain whichever payload charge is larger.
+        // Parse the header independently and run the seed on the ordinary
+        // decoder. Dynamic keys always cost at least their full byte length.
         let expected = (|| {
-            let (charged, _) = original.count_payload_at_current()?;
+            original.read_reference_key()?;
             let after = original.payload_remaining;
+            original.current_ptr = start;
             original.payload_remaining = remaining;
             let result = seed.deserialize(&mut original).map(Some);
-            if charged {
-                original.payload_remaining = original.payload_remaining.min(after);
-            }
+            original.payload_remaining = original.payload_remaining.min(after);
             result
         })()
         .map_err(|error: super::DecoderError| format!("{error:?}"));
@@ -3372,22 +3382,41 @@ mod tests {
             actual, expected,
             "start={start}, limit={limit}, remaining={remaining}"
         );
-        assert_eq!(cached.current_ptr, original.current_ptr);
-        assert_eq!(cached.state, original.state);
-        assert_eq!(cached.payload_remaining, original.payload_remaining);
+        assert_eq!(decoder.current_ptr, original.current_ptr);
+        assert_eq!(decoder.state, original.state);
+        assert_eq!(decoder.payload_remaining, original.payload_remaining);
+    }
+
+    #[test]
+    fn failed_key_pointer_resumes_at_the_map_value() {
+        let mut decoder = Decoder::new(&[0x20, 99, 0xa1, 42], 0);
+        let mut map = super::MapAccessor::<true> {
+            de: &mut decoder,
+            count: 2,
+        };
+        let err = map.next_key::<String>().unwrap_err();
+        assert!(matches!(
+            *err,
+            MaxMindDbError::InvalidDatabase {
+                offset: Some(99),
+                ..
+            }
+        ));
+        assert_eq!(map.size_hint(), Some(0));
+        assert_eq!(map.next_value::<u16>().unwrap(), 42);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
-    fn cached_map_keys_preserve_values_errors_cursors_and_budgets() {
+    fn dynamic_map_keys_preserve_values_errors_cursors_and_budgets() {
         let mut buf = [0x61; 80];
         buf[..2].copy_from_slice(&[0x20, 10]);
         for control in 0..=255 {
             buf[10] = control;
             for limit in 0..=buf.len() {
                 for remaining in [0, 1, 28, 32, 4096] {
-                    compare_cached_key(&buf, 0, limit, remaining, RawIdentifierSeed);
-                    compare_cached_key(&buf, 10, limit, remaining, RawIdentifierSeed);
+                    compare_dynamic_key(&buf, 0, limit, remaining, RawIdentifierSeed);
+                    compare_dynamic_key(&buf, 10, limit, remaining, RawIdentifierSeed);
                 }
             }
         }
@@ -3403,35 +3432,114 @@ mod tests {
             buf.resize(buf.len() + 285, 0xff); // identifiers preserve raw UTF-8 bytes
             for limit in [pointer.len() - 1, target, buf.len() - 1, buf.len()] {
                 for remaining in [0, 284, 285, 4096] {
-                    compare_cached_key(&buf, 0, limit, remaining, RawIdentifierSeed);
+                    compare_dynamic_key(&buf, 0, limit, remaining, RawIdentifierSeed);
                 }
             }
         }
     }
 
     #[test]
-    fn cached_map_keys_preserve_other_serde_entry_points() {
+    fn invalid_key_errors_identify_the_type_and_offset() {
+        for (key, message, offset) in [
+            (&[0x81, 0xff][..], "expected string map key, got type 4", 1),
+            (&[0xa1, 42], "expected string map key, got type 5", 1),
+            (&[0xe0], "expected string map key, got type 7", 1),
+            (
+                &[0x20, 2, 0xa1, 42],
+                "expected string map key, got type 5",
+                2,
+            ),
+            (&[0xdd], "expected string map key, got type 6", 1),
+        ] {
+            let mut check = Decoder::new(key, 0);
+            let verification = check
+                .verify_map_key(0, &mut VerificationState::new(key.len()))
+                .unwrap_err();
+            for kind in [super::KeyKind::Typed, super::KeyKind::Dynamic] {
+                let mut decoder = Decoder::new(key, 0);
+                decoder.activate_budget();
+                let err = decoder
+                    .deserialize_key(kind, RawIdentifierSeed)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), verification.to_string());
+                let MaxMindDbError::InvalidDatabase {
+                    message: actual,
+                    offset: pos,
+                } = *err
+                else {
+                    panic!("expected an invalid database error, got {err}");
+                };
+                assert_eq!(actual, message);
+                assert_eq!(pos, Some(offset));
+                assert_eq!(decoder.offset(), offset);
+            }
+        }
+    }
+
+    #[test]
+    fn string_keys_match_direct_decoding_at_the_limits() {
+        use std::marker::PhantomData;
+
+        // Compare with ordinary string decoding, including the cursor and
+        // the byte charge after a pointer, a depth error, or a short budget.
+        fn compare<'de, T: Deserialize<'de> + fmt::Debug + PartialEq>(buf: &'de [u8]) {
+            // Exercise one limit at a time. Key validation charges long
+            // identifiers before the seed can check the pointer depth.
+            for (depth, remaining) in [
+                (1, 0),
+                (1, 1),
+                (1, 32),
+                (1, 33),
+                (super::MAXIMUM_DATA_STRUCTURE_DEPTH, 4096),
+            ] {
+                let mut key = Decoder::new(buf, 0);
+                let mut direct = Decoder::new(buf, 0);
+                for de in [&mut key, &mut direct] {
+                    de.activate_budget();
+                    de.state |= u32::from(depth);
+                    de.payload_remaining = remaining;
+                }
+                let actual = key.deserialize_key(super::KeyKind::Typed, PhantomData::<T>);
+                let expected = T::deserialize(&mut direct);
+                assert_eq!(
+                    actual.map_err(|e| e.to_string()),
+                    expected.map_err(|e| e.to_string())
+                );
+                assert_eq!(key.offset(), direct.offset());
+                assert_eq!(key.state, direct.state);
+                assert_eq!(key.payload_remaining, direct.payload_remaining);
+            }
+        }
+
+        let long_key = [&[0x5d, 4][..], &[b'x'; 33]].concat();
+        for key in [b"\x41x".to_vec(), long_key] {
+            for buf in [key.clone(), [vec![0x20, 2], key].concat()] {
+                compare::<String>(&buf);
+                compare::<&str>(&buf);
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_map_keys_preserve_other_serde_entry_points() {
         use std::marker::PhantomData;
 
         let cases: &[&[u8]] = &[
             &[0x41, b'x'],
             &[0x20, 4, 0xa1, 42, 0x41, b'x'],
             &[0x20, 4, 0xa1, 42, 0x41],
-            &[0x81, 0xff], // bytes are not string identifiers
-            &[0xa1, 42],
-            &[0xe0],
         ];
         for &buf in cases {
             for remaining in [0, 1, 4096] {
-                compare_cached_key(buf, 0, buf.len(), remaining, PhantomData::<String>);
-                compare_cached_key(
+                compare_dynamic_key(buf, 0, buf.len(), remaining, PhantomData::<String>);
+                compare_dynamic_key(
                     buf,
                     0,
                     buf.len(),
                     remaining,
                     PhantomData::<serde_json::Value>,
                 );
-                compare_cached_key(
+                compare_dynamic_key(
                     buf,
                     0,
                     buf.len(),
@@ -3444,13 +3552,13 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "unsafe-str-decode"))]
-    fn cached_map_keys_do_not_bypass_utf8_validation_for_strings() {
+    fn dynamic_map_keys_do_not_bypass_utf8_validation_for_strings() {
         use std::marker::PhantomData;
 
         for buf in [&[0x41, 0xff][..], &[0x20, 2, 0x41, 0xff][..]] {
-            compare_cached_key(buf, 0, buf.len(), 4096, PhantomData::<String>);
-            compare_cached_key(buf, 0, buf.len(), 4096, PhantomData::<serde_json::Value>);
-            compare_cached_key(buf, 0, buf.len(), 4096, RawIdentifierSeed);
+            compare_dynamic_key(buf, 0, buf.len(), 4096, PhantomData::<String>);
+            compare_dynamic_key(buf, 0, buf.len(), 4096, PhantomData::<serde_json::Value>);
+            compare_dynamic_key(buf, 0, buf.len(), 4096, RawIdentifierSeed);
         }
     }
 
@@ -3569,6 +3677,20 @@ mod tests {
         buf.extend_from_slice(&[0x01, 0x04]); // one-element array
         append_pointer(&mut buf, 0);
         (buf, start)
+    }
+
+    #[test]
+    fn newtype_enum_counts_one_level_per_map() {
+        run_on_bounded_stack(|| {
+            let depth = usize::from(super::MAXIMUM_DATA_STRUCTURE_DEPTH);
+            let tag = b"\xe1\x44Next";
+            let mut buf = tag.repeat(depth + 1);
+            buf.extend_from_slice(b"\x43End");
+
+            decode_enum_at::<RecursiveEnum>(&buf, tag.len()).unwrap();
+            let err = decode_enum_at::<RecursiveEnum>(&buf, 0).unwrap_err();
+            assert!(err.to_string().contains("maximum data structure depth"));
+        });
     }
 
     #[test]
@@ -3751,6 +3873,70 @@ mod tests {
     }
 
     #[test]
+    fn enum_names_support_identifier_and_string_seeds() {
+        struct Name<K>(K);
+
+        impl<'de, K: DeserializeSeed<'de>> Visitor<'de> for Name<K> {
+            type Value = K::Value;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an enum variant")
+            }
+
+            fn visit_enum<A: serde::de::EnumAccess<'de>>(
+                self,
+                access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let (name, variant) = access.variant_seed(self.0)?;
+                serde::de::VariantAccess::unit_variant(variant)?;
+                Ok(name)
+            }
+        }
+
+        for buf in [&b"\x41U"[..], b"\xe1\x41U\xa1\x01"] {
+            let mut decoder = Decoder::new(buf, 0);
+            let name = decoder
+                .deserialize_enum("Kind", &["U"], Name(RawIdentifierSeed))
+                .unwrap();
+            assert_eq!(name, b"U");
+            assert_eq!(decoder.offset(), buf.len());
+
+            let mut decoder = Decoder::new(buf, 0);
+            let name = decoder
+                .deserialize_enum("Kind", &["U"], Name(std::marker::PhantomData::<&str>))
+                .unwrap();
+            assert_eq!(name, "U");
+            assert_eq!(decoder.offset(), buf.len());
+        }
+    }
+
+    #[test]
+    fn enum_at_end_of_input_returns_an_error() {
+        let err = decode_enum_at::<DataEnum>(&[], 0).unwrap_err();
+        assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
+
+        let err = decode_enum_at::<EnumField>(b"\xe1\x41e", 0).unwrap_err();
+        assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
+    }
+
+    #[test]
+    fn enum_unit_variant_checks_extended_string_bounds() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        enum Kind {
+            #[serde(rename = "abcdefghijklmnopqrstuvwxyz123")]
+            Long,
+        }
+
+        let buf = b"\x5d\x00abcdefghijklmnopqrstuvwxyz123";
+        for limit in [0, 1, buf.len() - 1] {
+            let mut decoder = Decoder::new_with_limit(buf, 0, limit);
+            let err = Kind::deserialize(&mut decoder).unwrap_err();
+            assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
+        }
+        assert_eq!(decode_enum_at::<Kind>(buf, 0).unwrap(), Kind::Long);
+    }
+
+    #[test]
     fn enum_data_variants_decode_from_single_entry_map() {
         // {"N": 5}
         let buf = [0xe1, 0x41, b'N', 0xc1, 0x05];
@@ -3785,6 +3971,10 @@ mod tests {
 
     #[test]
     fn enum_variants_follow_pointers_and_restore_continuation() {
+        // A pointer to the variant name, followed by the inline payload.
+        let buf = [0x41, b'N', 0xe1, 0x20, 0, 0xc1, 5];
+        assert_eq!(decode_enum_at::<DataEnum>(&buf, 2).unwrap(), DataEnum::N(5));
+
         // Offset 0: {"N": 5}. Offset 5: "U".
         let mut buf = vec![0xe1, 0x41, b'N', 0xc1, 0x05, 0x41, b'U'];
         let start = buf.len();
@@ -3828,9 +4018,42 @@ mod tests {
 
     #[test]
     fn enum_unit_variant_decodes_from_index() {
-        // uint16 3, the index of `U`.
-        let buf = [0xa1, 0x03];
-        assert_eq!(decode_enum_at::<DataEnum>(&buf, 0).unwrap(), DataEnum::U);
+        // The index of `U` encoded as uint16, uint32, and uint64.
+        for buf in [&[0xa1, 3][..], &[0xc1, 3], &[1, 2, 3]] {
+            assert_eq!(decode_enum_at::<DataEnum>(buf, 0).unwrap(), DataEnum::U);
+        }
+
+        // Serde's derive rejects int32 and uint128 indices.
+        for buf in [[1, 1, 3], [1, 3, 3]] {
+            let err = decode_enum_at::<DataEnum>(&buf, 0).unwrap_err();
+            assert!(matches!(*err, MaxMindDbError::Decoding { .. }));
+        }
+    }
+
+    #[test]
+    fn enum_names_must_be_utf8_strings() {
+        #[derive(Debug, Deserialize)]
+        enum Kind {
+            U,
+            #[serde(other)]
+            Unknown,
+        }
+
+        for start in [0, 2] {
+            // The same value inline and through a pointer.
+            let err = decode_enum_at::<Kind>(b"\x81U\x20\x00", start).unwrap_err();
+            assert!(matches!(*err, MaxMindDbError::Decoding { .. }));
+            let err = decode_enum_at::<Kind>(b"\x41\xff\x20\x00", start).unwrap_err();
+            assert!(matches!(
+                *err,
+                MaxMindDbError::InvalidDatabase {
+                    offset: Some(2),
+                    ..
+                }
+            ));
+            let unknown = decode_enum_at::<Kind>(b"\x41Z\x20\x00", start).unwrap();
+            assert!(matches!(unknown, Kind::Unknown));
+        }
     }
 
     #[test]
@@ -3840,6 +4063,19 @@ mod tests {
             A,
             #[serde(other)]
             Unknown,
+        }
+
+        // A catch-all may accept unknown names, but the key must be UTF-8.
+        let buf = [0xe1, 0x41, 0xff, 0xa1, 1, 0xe1, 0x20, 1, 0xa1, 1];
+        for start in [0, 5] {
+            let err = decode_enum_at::<Kind>(&buf, start).unwrap_err();
+            assert!(matches!(
+                *err,
+                MaxMindDbError::InvalidDatabase {
+                    offset: Some(3),
+                    ..
+                }
+            ));
         }
 
         // [{"Z": [1, {"x": 2}]}, "A"]: an unknown data variant from a newer
@@ -4069,6 +4305,33 @@ mod tests {
         assert_eq!(VerificationState::key(u32::MAX as usize).unwrap(), u32::MAX);
         let err = VerificationState::key(too_large).unwrap_err();
         assert!(err.to_string().contains("does not fit in 32 bits"), "{err}");
+    }
+
+    #[test]
+    fn verification_keeps_the_deepest_sibling() {
+        let mut buf = vec![0x41, b'x'];
+        let shared = buf.len();
+        // The first child reaches level three. The pointer to "x" reaches two.
+        buf.extend_from_slice(&[0x02, 0x04]);
+        buf.extend(nested_arrays(2));
+        append_pointer(&mut buf, 0);
+
+        let root = buf.len();
+        buf.extend([0x01, 0x04].repeat(125));
+        append_pointer(&mut buf, shared);
+
+        // Check both a fresh and a cached pointer to "x". Skipping the first
+        // array reduces the depth from 129 to the verification limit of 128.
+        for roots in [&[shared][..], &[0, shared]] {
+            let mut state = verify_roots(&buf, roots).unwrap();
+            Decoder::new(&buf, root + 2)
+                .skip_value_for_verification(&mut state)
+                .unwrap();
+            let err = Decoder::new(&buf, root)
+                .skip_value_for_verification(&mut state)
+                .unwrap_err();
+            assert!(err.to_string().contains("maximum data structure depth"));
+        }
     }
 
     #[test]

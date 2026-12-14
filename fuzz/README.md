@@ -1,35 +1,42 @@
 # Fuzzing
 
-The fuzz suite uses [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and
-requires a nightly Rust toolchain.
+Use a nightly Rust toolchain and the version of
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) in `mise.lock`.
+The reader target embeds three test databases from the Git submodule.
+From the repository root, run these commands.
 
-Install the runner and execute either target from the repository root:
-
-```console
-cargo install cargo-fuzz --locked
-cargo +nightly fuzz run decode
-cargo +nightly fuzz run reader
+```sh
+git submodule update --init
+mise install --locked cargo:cargo-fuzz
+mise exec cargo:cargo-fuzz -- cargo +nightly fuzz list
 ```
 
-`decode` sends arbitrary data-section values through both Serde decoding and
-the data-value verification decoder. `reader` exercises database opening,
-verification, lookups, full decoding, path decoding, and network iteration. It
-tests each input both as an arbitrary database and as mutations to a small valid
-database, which lets the fuzzer reach deeper parsing paths without a separate
-seed corpus.
+Choose a target and run it for 30 seconds. Omit `-- -max_total_time=30`
+to run until you stop it or it finds a crash.
 
-For a bounded local smoke test, pass libFuzzer options after `--`:
-
-```console
-cargo +nightly fuzz run decode -- -max_total_time=30
-cargo +nightly fuzz run reader -- -max_total_time=30
+```sh
+mise exec cargo:cargo-fuzz -- cargo +nightly fuzz run decode -- -max_total_time=30
+mise exec cargo:cargo-fuzz -- cargo +nightly fuzz run reader -- -max_total_time=30
 ```
 
-Crashes are written under `fuzz/artifacts/`. Minimize a crash with:
+Both targets decode values with a generic Serde visitor and as a map
+with `String` keys, a struct, and an enum. The enum accepts unit variants,
+newtype variants, and unknown names through `#[serde(other)]`.
 
-```console
-cargo +nightly fuzz tmin <target> fuzz/artifacts/<target>/<crash-file>
+- `decode` treats the input as one value in the data section. It also
+  verifies that value.
+- `reader` tries the input as a database and as edits to the IPv4,
+  mixed IPv4/IPv6, and decoder test databases. It verifies each database,
+  compares lookups with and without the prefix index, and visits up to
+  256 networks. It decodes the first 64 distinct record offsets per
+  database with each target type. The decoder database includes nested
+  maps and arrays for path lookups.
+
+If a target crashes, cargo-fuzz saves the input under `fuzz/artifacts/`.
+Minimize it with the same target.
+
+```sh
+mise exec cargo:cargo-fuzz -- cargo +nightly fuzz tmin <target> fuzz/artifacts/<target>/<crash-file>
 ```
 
-Then add the minimized input or an equivalent focused case to the normal test
-suite as a permanent regression test.
+Add the minimized input or a smaller equivalent case to the test suite.

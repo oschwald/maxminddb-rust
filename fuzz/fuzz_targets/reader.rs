@@ -1,31 +1,42 @@
 #![no_main]
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use libfuzzer_sys::fuzz_target;
-use maxminddb::{LookupResult, PathElement, Reader, WithinOptions};
+use maxminddb::{path, LookupResult, Reader, WithinOptions};
 
 mod common;
 
+// Distinct offsets can point to the same large value. Limit decoding
+// without cutting short network iteration or database verification.
+const MAX_DECODED_OFFSETS: usize = 64;
+
 // The mixed database has an IPv6 tree with an IPv4 subtree, so patches also
 // reach the IPv6 index and the IPv4 index built below the IPv4 start node.
-const SEED_DATABASES: [&[u8]; 2] = [
+// The decoder database adds nested maps and arrays for path lookups.
+const SEED_DATABASES: [&[u8]; 3] = [
     include_bytes!("../../test-data/test-data/MaxMind-DB-test-ipv4-24.mmdb"),
     include_bytes!("../../test-data/test-data/MaxMind-DB-test-mixed-24.mmdb"),
+    include_bytes!("../../test-data/test-data/MaxMind-DB-test-decoder.mmdb"),
 ];
 
-fn exercise_lookup<S>(lookup: &LookupResult<'_, S>)
-where
-    S: AsRef<[u8]>,
-{
+fn exercise_lookup(lookup: &LookupResult<'_, &[u8]>, decoded: &mut HashSet<usize>) {
     let _ = lookup.network();
+    if let Some(offset) = lookup.offset() {
+        if decoded.len() >= MAX_DECODED_OFFSETS || !decoded.insert(offset) {
+            return;
+        }
+    }
+
     let _ = lookup.decode::<common::FuzzValue>();
+    let _ = lookup.decode::<common::FuzzMap>();
+    let _ = lookup.decode::<common::FuzzRecord>();
+    let _ = lookup.decode::<common::FuzzEnum>();
 
-    let map_path = [PathElement::Key("country"), PathElement::Key("iso_code")];
-    let _ = lookup.decode_path::<common::FuzzValue>(&map_path);
-
-    let array_path = [PathElement::Key("array"), PathElement::Index(0)];
-    let _ = lookup.decode_path::<common::FuzzValue>(&array_path);
+    let _ = lookup.decode_path::<&str>(&path!["ip"]);
+    let _ = lookup.decode_path::<common::FuzzValue>(&path!["array", 0]);
+    let _ = lookup.decode_path::<u32>(&path!["map", "mapX", "arrayX", 1]);
 }
 
 fn exercise_database(data: &[u8], address_seed: &[u8]) {
@@ -59,17 +70,18 @@ fn exercise_database(data: &[u8], address_seed: &[u8]) {
             .map(|result| (result.offset(), result.network().map_err(|e| e.to_string())))
             .map_err(|e| e.to_string())
     };
+    let mut decoded = HashSet::new();
     for address in addresses {
         let indexed = reader.lookup(address);
         assert_eq!(describe(&indexed), describe(&direct.lookup(address)));
         if let Ok(lookup) = &indexed {
-            exercise_lookup(lookup);
+            exercise_lookup(lookup, &mut decoded);
         }
     }
 
     if let Ok(networks) = reader.networks(WithinOptions::default()) {
         for lookup in networks.take(256).flatten() {
-            exercise_lookup(&lookup);
+            exercise_lookup(&lookup, &mut decoded);
         }
     }
 }
@@ -81,11 +93,12 @@ fuzz_target!(|data: &[u8]| {
     // Also interpret the input as byte patches against a valid tiny database.
     // This keeps enough structure intact for mutations to reach search-tree and
     // data-section decoding quickly, without needing a checked-in corpus copy.
+    let (patches, _) = data.as_chunks::<3>();
     for seed in SEED_DATABASES {
         let mut database = seed.to_vec();
-        for patch in data.chunks_exact(3) {
-            let offset = usize::from(u16::from_be_bytes([patch[0], patch[1]])) % database.len();
-            database[offset] = patch[2];
+        for &[high, low, byte] in patches {
+            let offset = usize::from(u16::from_be_bytes([high, low])) % database.len();
+            database[offset] = byte;
         }
         exercise_database(&database, data);
     }

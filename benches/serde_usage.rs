@@ -1,6 +1,7 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use maxminddb::geoip2;
 use maxminddb::{LookupResult, PathElement, Reader};
+use std::collections::{BTreeMap, HashMap};
 use std::hint::black_box;
 
 use std::net::IpAddr;
@@ -127,6 +128,40 @@ pub fn serde_usage_benchmark(c: &mut Criterion) {
     });
     c.bench_function("serde_usage/decode_path_city_name", |b| {
         b.iter(|| bench_decode_path_city_name(&cached_results))
+    });
+
+    // Only time records that have a names map. A missing city would
+    // measure the path search without decoding any string keys.
+    let names = [PathElement::Key("city"), PathElement::Key("names")];
+    let cities: Vec<_> = cached_results
+        .iter()
+        .filter(|r| {
+            r.decode_path::<serde::de::IgnoredAny>(&names)
+                .unwrap()
+                .is_some()
+        })
+        .collect();
+    assert!(
+        !cities.is_empty(),
+        "no records with city.names in {DB_FILE}"
+    );
+    c.bench_function("serde_usage/city_names_borrowed", |b| {
+        b.iter(|| {
+            for result in &cities {
+                black_box(result.decode_path::<BTreeMap<&str, &str>>(&names).unwrap());
+            }
+        })
+    });
+    c.bench_function("serde_usage/city_names_owned", |b| {
+        b.iter(|| {
+            for result in &cities {
+                black_box(
+                    result
+                        .decode_path::<HashMap<String, String>>(&names)
+                        .unwrap(),
+                );
+            }
+        })
     });
 }
 

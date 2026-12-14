@@ -1,9 +1,4 @@
-//! Lookup result types for deferred decoding.
-//!
-//! This module provides `LookupResult`, which enables lazy decoding of
-//! MaxMind DB records. Instead of immediately deserializing data, you
-//! get a lightweight handle that can be decoded later or navigated
-//! selectively via paths.
+//! Lookup results and paths for reading individual fields.
 
 use std::net::IpAddr;
 
@@ -14,37 +9,29 @@ use crate::decoder::{TYPE_ARRAY, TYPE_MAP};
 use crate::error::MaxMindDbError;
 use crate::reader::Reader;
 
-/// The result of looking up an IP address in a MaxMind DB.
+/// A network and an optional record from a lookup or network iterator.
 ///
-/// This is a lightweight handle (~40 bytes) that stores the lookup result
-/// without immediately decoding the data. You can:
-///
-/// - Check if data exists with [`has_data()`](Self::has_data)
-/// - Get the network containing the IP with [`network()`](Self::network)
-/// - Decode the full record with [`decode()`](Self::decode)
-/// - Decode a specific path with [`decode_path()`](Self::decode_path)
+/// The result borrows the [`Reader`]. A copy still refers to the
+/// same record. You can call [`decode()`](Self::decode) and
+/// [`decode_path()`](Self::decode_path) more than once on the same result.
+/// Each call decodes the data it requests.
 ///
 /// # Example
 ///
 /// ```
-/// use maxminddb::{geoip2, path, Reader};
-/// use std::net::IpAddr;
+/// use maxminddb::{path, Reader};
 ///
-/// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-/// let ip: IpAddr = "89.160.20.128".parse().unwrap();
-///
-/// let result = reader.lookup(ip).unwrap();
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+/// let result = reader.lookup("89.160.20.128".parse()?)?;
+/// println!("Network: {}", result.network()?);
 ///
 /// if result.has_data() {
-///     // Full decode
-///     let city: geoip2::City = result.decode().unwrap().unwrap();
-///
-///     // Or selective decode via path
-///     let country_code: Option<String> = result
-///         .decode_path(&path!["country", "iso_code"])
-///         .unwrap();
-///     println!("Country: {:?}", country_code);
+///     let country: Option<&str> = result.decode_path(&path!["country", "iso_code"])?;
+///     println!("Country: {}", country.unwrap_or("Unknown"));
 /// }
+/// # Ok(())
+/// # }
 /// ```
 pub struct LookupResult<'a, S: AsRef<[u8]>> {
     reader: &'a Reader<S>,
@@ -141,29 +128,24 @@ impl<'a, S: AsRef<[u8]>> LookupResult<'a, S> {
         }
     }
 
-    /// Returns true if the database contains data for this IP address.
+    /// Returns `true` if the network has a record, even an empty map or array.
     ///
-    /// Note that `false` means the database has no data for this IP,
-    /// which is different from an error during lookup.
+    /// This checks for a record without decoding it. Decoding can still fail.
     #[inline]
     pub fn has_data(&self) -> bool {
         self.data_offset.is_some()
     }
 
-    /// Returns the network containing the looked-up IP address.
+    /// Returns the matched network, even when the network has no record.
     ///
-    /// This is the most specific network in the database that contains
-    /// the IP, regardless of whether data was found.
+    /// For [`Reader::lookup()`], the network has the same address family as
+    /// the query, including for IPv4-mapped IPv6 addresses. The exception
+    /// is an IPv4 query in an IPv6 database that reaches a leaf before the
+    /// IPv4 subtree begins. That network remains IPv6.
     ///
-    /// The returned network preserves the IP version of the original lookup:
-    /// - IPv4 lookups return IPv4 networks (unless the match occurs before the
-    ///   IPv4 subtree begins, see below)
-    /// - IPv6 lookups return IPv6 networks (including IPv4-mapped addresses)
-    ///
-    /// Special case: If an IPv4 address is looked up in an IPv6 database but
-    /// the matching record is above the IPv4 subtree (e.g., a database with
-    /// no IPv4 subtree), an IPv6 network is returned since there's no valid
-    /// IPv4 representation.
+    /// For results from [`Reader::within()`] and [`Reader::networks()`],
+    /// networks in the IPv4 subtree appear as IPv4 even if the requested
+    /// range was IPv6.
     pub fn network(&self) -> Result<IpNetwork, MaxMindDbError> {
         let (ip, prefix) = match (self.source, self.network_kind, self.ip) {
             (_, NetworkKind::V4, IpAddr::V4(v4)) => (IpAddr::V4(v4), self.prefix_len),
@@ -184,81 +166,54 @@ impl<'a, S: AsRef<[u8]>> LookupResult<'a, S> {
         IpNetwork::new(network_ip, prefix).map_err(MaxMindDbError::InvalidNetwork)
     }
 
-    /// Returns the data section offset if found, for use as a cache key.
+    /// Returns the record's byte offset in the data section, or `None` if
+    /// the network has no record.
     ///
-    /// Multiple IP addresses often point to the same data record. This
-    /// offset can be used to deduplicate decoding or cache results.
-    ///
-    /// Returns `None` if the IP was not found.
+    /// If several networks share a record, use the offset as a cache key
+    /// to avoid decoding it repeatedly. Keep the cache local to this
+    /// database. Offsets can change when you update the file.
     #[inline]
     pub fn offset(&self) -> Option<usize> {
         self.data_offset
     }
 
-    /// Decodes the full record into the specified type.
+    /// Decodes the record into a [`crate::geoip2`] type or your own Serde type.
     ///
-    /// Returns:
-    /// - `Ok(Some(T))` if found and successfully decoded
-    /// - `Ok(None)` if the IP was not found in the database
-    /// - `Err(...)` if decoding fails
+    /// Returns `Ok(None)` if the network has no record. If the record is
+    /// present, this method returns `Ok(Some(value))` or a decoding error.
     ///
-    /// Any operation that enters an MMDB map or array has an expansion budget
-    /// of 65,536 logical values and 2 MiB of string and bytes payload. Dynamic
-    /// `deserialize_any`, enum, and raw-string-helper entry points activate the
-    /// budget before the value's type is known. Only scalar values requested
-    /// directly through a typed scalar entry point avoid this bookkeeping. The
-    /// decoder reserves a container's declared children before Serde can
-    /// allocate for them, repeated pointer targets are charged on every
-    /// expansion, and ignored fields do not expand pointer targets. Exceeding
-    /// either decoder-wide operation limit returns
-    /// [`MaxMindDbError::ResourceLimit`] rather than treating the database as
-    /// necessarily corrupt.
+    /// # Example
     ///
-    /// Concrete-schema identifiers get a 32-byte allowance per logical value
-    /// before using the 2 MiB payload counter, whether they are encoded inline
-    /// or behind a pointer. The logical-value limit bounds all such allowances
-    /// to another 2 MiB. Thus, after an operation activates its budget,
-    /// expanded string and byte payload remains bounded to at most 4 MiB even
-    /// for custom identifier visitors. A scalar-only typed decode remains
-    /// limited only by the MMDB format's maximum encoded payload size.
+    /// You can borrow strings from the database and omit fields you don't
+    /// need. Here the struct selects just the country code from a City record.
     ///
-    /// Maps, arrays, and pointers may nest at most 512 levels deep, the limit
-    /// libmaxminddb and the Go reader use. Each map, array, and pointer counts
-    /// as one level, so a pointer and the container it points to take two,
-    /// and a pointer to a string or number takes one. Pointers to struct field
-    /// or enum variant names do not count. Decoding into a newtype enum
-    /// variant adds one level of its own. The decoder reports deeper data as
-    /// [`MaxMindDbError::InvalidDatabase`], though a `Deserialize` impl that
-    /// catches errors, such as an untagged enum, may replace that error.
-    /// Values skipped as unknown fields or [`serde::de::IgnoredAny`] have a
-    /// separate limit of 128 levels, counted from where skipping starts.
+    /// ```
+    /// use maxminddb::Reader;
+    /// use serde::Deserialize;
     ///
-    /// Decoding recurses once per level, so the stack it needs grows with
-    /// nesting and with the target type's own `Deserialize` frames. In Cargo's
-    /// default `dev` profile on x86-64 Linux, decoding 512 levels takes about
-    /// 0.6 to 0.8 MiB of stack for `serde_json::Value`, 0.85 MiB for a
-    /// one-field derived recursive struct, 1.2 MiB for one that also skips a
-    /// 128-level unknown field, and 1.3 MiB for a derived newtype over a
-    /// `HashMap`. These fit the 2 MiB default for spawned threads. A derived
-    /// struct's own frame grows with its field count in that profile, so a
-    /// recursive struct with a dozen fields can need 2.5 MiB or more. An
-    /// optimized build needs a small fraction of these figures. A main thread
-    /// with a smaller stack, such as the usual 1 MiB on Windows, a wide or
-    /// custom recursive `Deserialize`, or an unoptimized build with debug
-    /// assertions turned off may need a larger stack.
+    /// #[derive(Deserialize)]
+    /// struct Record<'a> {
+    ///     #[serde(borrow)]
+    ///     country: Country<'a>,
+    /// }
     ///
-    /// These general limits do not replace tighter bounds implied by an
-    /// application's schema. A collection with a small semantic maximum should
-    /// enforce it in its `Deserialize` implementation or a Serde
-    /// `deserialize_with` visitor, before allocating or consuming its elements.
-    /// The built-in [`crate::geoip2::City`] and [`crate::geoip2::Enterprise`]
-    /// schemas cap their subdivision lists at
-    /// [`crate::geoip2::MAX_SUBDIVISIONS`] in every Serde format. An otherwise
-    /// valid oversized MMDB list that reaches the schema visitor returns
-    /// [`MaxMindDbError::Decoding`]; malformed data and decoder-wide limits may
-    /// fail earlier with their corresponding error variants.
-    /// Custom deserializers that bypass Serde's map and sequence entry points
-    /// remain responsible for bounding their own traversal over untrusted data.
+    /// #[derive(Deserialize)]
+    /// struct Country<'a> {
+    ///     iso_code: &'a str,
+    /// }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let result = reader.lookup("89.160.20.128".parse()?)?;
+    /// let record: Record = result.decode()?.unwrap();
+    /// assert_eq!(record.country.iso_code, "SE");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Both fields are required in this example. Use `Option<T>` for fields
+    /// that may be absent, or [`decode_path()`](Self::decode_path) for a
+    /// single optional value.
     ///
     /// # Numeric types
     ///
@@ -284,21 +239,70 @@ impl<'a, S: AsRef<[u8]>> LookupResult<'a, S> {
     /// Serde also applies its own conversion rules to values it buffers,
     /// such as flattened fields.
     ///
-    /// # Example
+    /// # Enum variants
     ///
-    /// ```
-    /// use maxminddb::{Reader, geoip2};
-    /// use std::net::IpAddr;
+    /// For an externally tagged enum, encode a variant with data as a
+    /// single-entry map. The key is the UTF-8 variant name and the value
+    /// is its payload. For example, `Message::Text("hello")` corresponds to
+    /// `{"Text": "hello"}`. A bare `"Text"` cannot supply a payload.
     ///
-    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-    /// let ip: IpAddr = "89.160.20.128".parse().unwrap();
+    /// For unit variants, Serde's derive accepts a string name or a zero-based
+    /// index encoded as uint16, uint32, or uint64. In map form, a unit variant
+    /// skips the value. This lets a `#[serde(other)]` variant accept an unknown
+    /// variant with data.
     ///
-    /// let result = reader.lookup(ip).unwrap();
-    /// if let Some(city) = result.decode::<geoip2::City>()? {
-    ///     println!("Found city data");
-    /// }
-    /// # Ok::<(), maxminddb::MaxMindDbError>(())
-    /// ```
+    /// # Decoding limits
+    ///
+    /// The decoder counts the work needed to expand a record. Each call
+    /// has these limits once it enters a map or array.
+    ///
+    /// - **65,536 values.** The decoder counts a container's declared
+    ///   children before Serde can allocate space for them. Each map entry
+    ///   contributes two values.
+    /// - **2 MiB of strings and bytes.** The first 32 bytes of each schema
+    ///   identifier, such as a field or variant name, do not count toward
+    ///   this limit. The value limit caps this allowance at another 2 MiB.
+    ///
+    /// The decoder counts a shared value each time it expands it. Exceeding
+    /// either limit returns [`MaxMindDbError::ResourceLimit`].
+    ///
+    /// The decoder checks the type of each map key it reads. When it skips
+    /// an entire map, it skips the keys and values without following pointers.
+    /// Use [`Reader::verify()`](crate::Reader::verify) to check the whole database.
+    ///
+    /// `deserialize_any`, enums, newtype structs, and
+    /// [`crate::deserialize_any_with_raw_strings()`] start counting before
+    /// the decoder knows the stored type. A direct request for a typed
+    /// scalar such as a string does not start these counters.
+    ///
+    /// A schema can set lower limits. For example, [`crate::geoip2::City`]
+    /// and [`crate::geoip2::Enterprise`] accept at most
+    /// [`crate::geoip2::MAX_SUBDIVISIONS`] subdivisions. A longer list that
+    /// reaches their visitor returns [`MaxMindDbError::Decoding`]. Malformed
+    /// data or a decoder limit can cause an earlier error. For custom
+    /// collections, check the length before allocating. Custom deserializers
+    /// that bypass Serde's map and sequence methods must bound their own work.
+    ///
+    /// # Nesting and stack space
+    ///
+    /// The decoder allows 512 levels. Each map, array, and pointer counts
+    /// as one level. A pointer to a map takes two levels. Pointers to
+    /// struct field or enum variant names do not count. A newtype enum
+    /// variant counts once for its wrapper map.
+    ///
+    /// Unknown fields and [`serde::de::IgnoredAny`] have a separate limit
+    /// of 128 levels from the point where skipping starts. Exceeding a
+    /// depth limit returns [`MaxMindDbError::InvalidDatabase`]. A
+    /// `Deserialize` implementation that catches errors, such as an untagged
+    /// enum, can replace that error.
+    ///
+    /// Deeply nested values can exhaust the thread stack before reaching
+    /// the limit. Stack use depends on the target type, build profile, and
+    /// platform. For example, at 512 levels on x86-64 Linux, a default
+    /// debug build used about 0.6 to 0.8 MiB for `serde_json::Value` but
+    /// over 2 MiB for a recursive struct with a dozen fields. Consider a
+    /// larger stack for wide recursive types or unoptimized builds with
+    /// debug assertions disabled.
     #[inline]
     pub fn decode<T>(&self) -> Result<Option<T>, MaxMindDbError>
     where
@@ -314,47 +318,37 @@ impl<'a, S: AsRef<[u8]>> LookupResult<'a, S> {
             .map_err(|error| error.with_invalid_database_offset_base(self.reader.pointer_base))
     }
 
-    /// Decodes a value at a specific path within the record.
+    /// Decodes one value without deserializing the rest of the record.
     ///
-    /// Returns:
-    /// - `Ok(Some(T))` if the path exists and was successfully decoded
-    /// - `Ok(None)` if the path doesn't exist (key missing, index out of bounds)
-    /// - `Err(...)` if there's a type mismatch during navigation (e.g., `Key` on an array)
+    /// Use [`path!`](crate::path) to select map keys and array elements.
+    /// Indexes start at zero. Negative indexes count from the end, so
+    /// `-1` selects the last element. An empty path decodes the record.
     ///
-    /// If `has_data() == false`, returns `Ok(None)`.
-    /// The selected value follows the numeric type rules in [`decode()`](Self::decode).
+    /// If the record, key, or array element is missing, this returns
+    /// `Ok(None)`. Using a key on an array or an index on a map returns a
+    /// decoding error. The selected value must match the requested type
+    /// under the same rules as [`decode()`](Self::decode).
     ///
-    /// Path traversal does not expand skipped pointer targets. Navigation and
-    /// the selected value share the container and payload budgets described by
-    /// [`decode()`](Self::decode); resource-limit errors include the path reached
-    /// when the limit was detected.
-    ///
-    /// # Path Elements
-    ///
-    /// - `PathElement::Key("name")` - Navigate into a map by key
-    /// - `PathElement::Index(0)` - Navigate into an array by index (0 = first element)
-    /// - `PathElement::IndexFromEnd(0)` - Navigate from the end (0 = last element)
+    /// Navigation and decoding share the value and byte limits described
+    /// in [`decode()`](Self::decode). Navigation skips unrelated pointer
+    /// targets. A [`MaxMindDbError::ResourceLimit`] includes the path reached
+    /// when the decoder hit the limit.
     ///
     /// # Example
     ///
     /// ```
     /// use maxminddb::{path, Reader};
-    /// use std::net::IpAddr;
     ///
-    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-    /// let ip: IpAddr = "89.160.20.128".parse().unwrap();
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let result = reader.lookup("89.160.20.128".parse()?)?;
     ///
-    /// let result = reader.lookup(ip).unwrap();
-    ///
-    /// // Navigate to country.iso_code
-    /// let iso_code: Option<String> = result
-    ///     .decode_path(&path!["country", "iso_code"])
-    ///     .unwrap();
-    ///
-    /// // Navigate to subdivisions[0].names.en
-    /// let subdiv_name: Option<String> = result
-    ///     .decode_path(&path!["subdivisions", 0, "names", "en"])
-    ///     .unwrap();
+    /// let country: Option<&str> = result.decode_path(&path!["country", "iso_code"])?;
+    /// let region: Option<&str> = result.decode_path(&path!["subdivisions", 0, "names", "en"])?;
+    /// assert_eq!(country, Some("SE"));
+    /// assert!(region.is_some());
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn decode_path<T>(&self, path: &[PathElement<'_>]) -> Result<Option<T>, MaxMindDbError>
     where
@@ -509,26 +503,16 @@ fn render_path(path: &[PathElement<'_>]) -> String {
     s
 }
 
-/// A path element for navigating into nested data structures.
+/// One step in a [`LookupResult::decode_path()`] query.
 ///
-/// Used with [`LookupResult::decode_path()`] to selectively decode
-/// specific fields without parsing the entire record.
-///
-/// # Creating Path Elements
-///
-/// You can create path elements directly or use the [`path!`](crate::path) macro
-/// for a more convenient syntax:
+/// You can construct the elements directly or use [`path!`](crate::path).
+/// The macro's `-1` corresponds to [`IndexFromEnd(0)`](Self::IndexFromEnd).
 ///
 /// ```
 /// use maxminddb::{path, PathElement};
 ///
-/// // Direct construction
-/// let path = [PathElement::Key("country"), PathElement::Key("iso_code")];
-///
-/// // Using the macro - string literals become Keys, integers become Indexes
-/// let path = path!["country", "iso_code"];
-/// let path = path!["subdivisions", 0, "names"];  // Mixed keys and indexes
-/// let path = path!["array", -1];  // Negative indexes count from the end
+/// let last = [PathElement::Key("subdivisions"), PathElement::IndexFromEnd(0)];
+/// assert_eq!(path!["subdivisions", -1], last);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathElement<'a> {
@@ -556,7 +540,8 @@ impl From<i32> for PathElement<'_> {
     /// Converts an integer to a path element.
     ///
     /// - Non-negative values become `Index(n)`
-    /// - Negative values become `IndexFromEnd(-n - 1)`, so `-1` is the last element
+    /// - Negative values count from the end, so `-1` selects the last element.
+    /// - On 32-bit platforms, `i32::MIN` maps to `IndexFromEnd(usize::MAX)`.
     fn from(n: i32) -> Self {
         signed_index_to_path_element(n as isize)
     }
@@ -593,16 +578,10 @@ fn signed_index_to_path_element<'a>(n: isize) -> PathElement<'a> {
     }
 }
 
-/// Creates a path for use with [`LookupResult::decode_path()`](crate::LookupResult::decode_path).
+/// Builds an array of [`PathElement`] values for [`LookupResult::decode_path()`].
 ///
-/// This macro provides a convenient way to construct paths with mixed string keys
-/// and integer indexes.
-///
-/// # Syntax
-///
-/// - String literals become [`PathElement::Key`]
-/// - Non-negative integers become [`PathElement::Index`]
-/// - Negative integers become [`PathElement::IndexFromEnd`] (e.g., `-1` is the last element)
+/// Use `&str` for map keys and `i32`, `isize`, or `usize` for array indexes.
+/// Zero selects the first element, and `-1` selects the last.
 ///
 /// # Examples
 ///

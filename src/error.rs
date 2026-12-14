@@ -16,9 +16,8 @@ pub enum MaxMindDbError {
     InvalidDatabase {
         /// Description of what is invalid.
         message: String,
-        /// Byte offset where the error was detected. Reader operations report
-        /// an absolute database-file offset; decoding a standalone section
-        /// reports an offset relative to that input.
+        /// Byte offset from the start of the database file. When decoding
+        /// a standalone section, the offset starts at that section.
         offset: Option<usize>,
     },
 
@@ -43,20 +42,20 @@ pub enum MaxMindDbError {
     Decoding {
         /// Description of the decoding error.
         message: String,
-        /// Byte offset relative to the section being decoded: the data section
-        /// for records, or the metadata value after its marker for metadata.
+        /// Byte offset from the start of the data section for records,
+        /// or from the first byte after the metadata marker for metadata.
         offset: Option<usize>,
-        /// JSON-pointer-like path to the field (e.g., "/city/names/en").
+        /// Path to the field, such as `/city/names/en`, for `decode_path()`.
         path: Option<String>,
     },
 
-    /// Decoding or verification stopped because it exceeded an expansion or
-    /// work safety limit.
+    /// The decoder expanded too many values or bytes, or verification
+    /// exceeded its work limit.
     ///
-    /// This does not necessarily mean that the database is structurally
-    /// invalid. Schema-specific limits reported by a custom Serde visitor use
-    /// [`MaxMindDbError::Decoding`] instead. Applications may choose a narrower
-    /// schema or reject the database as untrusted input.
+    /// A valid database can exceed these limits. See
+    /// [`crate::LookupResult::decode()`] and [`crate::Reader::verify()`].
+    /// If a Serde visitor rejects a value because of its own limit,
+    /// the reader returns [`MaxMindDbError::Decoding`].
     #[error(
         "{}",
         format_contextual_error("resource limit exceeded", .message, .offset, .path.as_deref())
@@ -64,10 +63,10 @@ pub enum MaxMindDbError {
     ResourceLimit {
         /// Description of the limit that was exceeded.
         message: String,
-        /// Byte offset relative to the section being decoded: the data section
-        /// for records, or the metadata value after its marker for metadata.
+        /// Byte offset from the start of the data section for records,
+        /// or from the first byte after the metadata marker for metadata.
         offset: Option<usize>,
-        /// JSON-pointer-like path to the field (e.g., "/subdivisions").
+        /// Path reached by `decode_path()`, such as `/subdivisions`.
         path: Option<String>,
     },
 
@@ -109,7 +108,7 @@ fn format_contextual_error(
 }
 
 impl MaxMindDbError {
-    /// Creates an InvalidDatabase error with just a message.
+    /// Creates an [`Self::InvalidDatabase`] error with just a message.
     pub fn invalid_database(message: impl Into<String>) -> Self {
         MaxMindDbError::InvalidDatabase {
             message: message.into(),
@@ -117,7 +116,7 @@ impl MaxMindDbError {
         }
     }
 
-    /// Creates an InvalidDatabase error with message and offset.
+    /// Creates an [`Self::InvalidDatabase`] error with message and offset.
     pub fn invalid_database_at(message: impl Into<String>, offset: usize) -> Self {
         MaxMindDbError::InvalidDatabase {
             message: message.into(),
@@ -125,7 +124,7 @@ impl MaxMindDbError {
         }
     }
 
-    /// Creates a Decoding error with just a message.
+    /// Creates a [`Self::Decoding`] error with just a message.
     pub fn decoding(message: impl Into<String>) -> Self {
         MaxMindDbError::Decoding {
             message: message.into(),
@@ -134,7 +133,7 @@ impl MaxMindDbError {
         }
     }
 
-    /// Creates a Decoding error with message and offset.
+    /// Creates a [`Self::Decoding`] error with message and offset.
     pub fn decoding_at(message: impl Into<String>, offset: usize) -> Self {
         MaxMindDbError::Decoding {
             message: message.into(),
@@ -143,7 +142,7 @@ impl MaxMindDbError {
         }
     }
 
-    /// Creates a Decoding error with message, offset, and path.
+    /// Creates a [`Self::Decoding`] error with message, offset, and path.
     pub fn decoding_at_path(
         message: impl Into<String>,
         offset: usize,
@@ -156,7 +155,7 @@ impl MaxMindDbError {
         }
     }
 
-    /// Creates a ResourceLimit error with a message and offset.
+    /// Creates a [`Self::ResourceLimit`] error with a message and offset.
     pub fn resource_limit_at(message: impl Into<String>, offset: usize) -> Self {
         MaxMindDbError::ResourceLimit {
             message: message.into(),
@@ -181,7 +180,7 @@ impl MaxMindDbError {
         }
     }
 
-    /// Creates an InvalidInput error.
+    /// Creates an [`Self::InvalidInput`] error.
     pub fn invalid_input(message: impl Into<String>) -> Self {
         MaxMindDbError::InvalidInput {
             message: message.into(),

@@ -10,7 +10,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::MaxMindDbError;
 
-/// Metadata about the MaxMind DB file.
+/// Information about the database returned by [`crate::Reader::metadata()`].
+///
+/// The reader requires the exact numeric types in the MaxMind DB
+/// specification. It rejects duplicate known fields and duplicate language
+/// keys in [`description`](Self::description). It skips unknown fields
+/// whose values use supported data types.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Metadata {
     /// Major version of the binary format (always 2).
@@ -20,29 +25,27 @@ pub struct Metadata {
     pub binary_format_minor_version: u16,
     /// Unix timestamp when the database was built.
     pub build_epoch: u64,
-    /// Database type (e.g., "GeoIP2-City", "GeoLite2-Country").
+    /// Database type, such as `GeoIP2-City` or `GeoLite2-Country`.
     pub database_type: String,
     /// Map of language codes to database descriptions.
     #[serde(deserialize_with = "deserialize_description")]
     pub description: BTreeMap<String, String>,
-    /// IP version supported (4 or 6).
+    /// Address family of the search tree. An IPv4 tree (`4`) supports only
+    /// IPv4 queries. An IPv6 tree (`6`) also accepts IPv4 queries.
     pub ip_version: u16,
-    /// Languages available in the database.
-    ///
-    /// The spec makes this key optional. It is empty when the database
-    /// omits it.
+    /// Available languages. Empty if the database omits this optional field.
     #[serde(default)]
     pub languages: Vec<String>,
     /// Number of nodes in the search tree.
     pub node_count: u32,
-    /// Size of each record in bits (24, 28, or 32).
+    /// Width of each child pointer in the search tree, in bits (24, 28, or 32).
     pub record_size: u16,
 }
 
 /// Deserializes the `description` map, rejecting repeated language keys.
 ///
 /// The spec requires metadata keys to be unique. Serde's derived struct
-/// deserializer already rejects repeated top-level keys, but a plain
+/// deserializer rejects duplicates of known top-level keys, but a plain
 /// `BTreeMap` would silently keep the last value for a repeated key in the
 /// nested `description` map.
 fn deserialize_description<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
@@ -84,11 +87,10 @@ where
 }
 
 impl Metadata {
-    /// Returns the database build time as a `SystemTime`.
+    /// Returns the time the database was built.
     ///
-    /// This converts the `build_epoch` Unix timestamp to a `SystemTime`.
-    /// If `build_epoch` is too large to represent on this platform, this
-    /// returns an [`InvalidDatabase`](MaxMindDbError::InvalidDatabase) error.
+    /// Returns [`MaxMindDbError::InvalidDatabase`] if this platform cannot
+    /// represent [`build_epoch`](Self::build_epoch) as a [`SystemTime`].
     ///
     /// # Example
     ///

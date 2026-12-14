@@ -1,54 +1,28 @@
-//! GeoIP2 and GeoLite2 database record structures
+//! Record types for GeoIP2 and GeoLite2 databases.
 //!
-//! This module provides strongly-typed Rust structures that correspond to the
-//! various GeoIP2 and GeoLite2 database record formats.
+//! Pass a record type to [`LookupResult::decode()`](crate::LookupResult::decode).
+//! For example, use [`City`] for a GeoLite2 City database. If you only need
+//! country information from that database, you can use [`Country`].
 //!
-//! # Record Types
+//! Strings borrow from the database. Missing nested records use their
+//! defaults, so you can read `city.country.iso_code` directly. An absent
+//! country code gives you `None`, and absent subdivisions give you an empty
+//! vector.
 //!
-//! - [`City`] - Complete city-level geolocation data (most comprehensive)
-//! - [`Country`] - Country-level geolocation data
-//! - [`Enterprise`] - Enterprise database with additional confidence scores
-//! - [`Isp`] - Internet Service Provider information
-//! - [`AnonymousIp`] - Anonymous proxy and VPN detection
-//! - [`ConnectionType`] - Connection type classification
-//! - [`Domain`] - Domain information
-//! - [`Asn`] - Autonomous System Number data
-//! - [`DensityIncome`] - Population density and income data
+//! # Example
 //!
-//! # Usage Examples
+//! ```
+//! use maxminddb::{geoip2, Reader};
 //!
-//! ```rust
-//! use maxminddb::{Reader, geoip2};
-//! use std::net::IpAddr;
-//!
-//! # fn main() -> Result<(), maxminddb::MaxMindDbError> {
-//! let reader = Reader::open_readfile(
-//!     "test-data/test-data/GeoIP2-City-Test.mmdb")?;
-//! let ip: IpAddr = "89.160.20.128".parse().unwrap();
-//!
-//! // City lookup - nested structs are always present (default to empty)
-//! let result = reader.lookup(ip)?;
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+//! let result = reader.lookup("89.160.20.128".parse()?)?;
 //! if let Some(city) = result.decode::<geoip2::City>()? {
-//!     // Direct access to nested structs - no Option unwrapping needed
-//!     if let Some(name) = city.city.names.english {
-//!         println!("City: {}", name);
-//!     }
-//!     if let Some(code) = city.country.iso_code {
-//!         println!("Country: {}", code);
-//!     }
-//!     // Subdivisions is a Vec, empty if not present
-//!     for sub in &city.subdivisions {
-//!         if let Some(code) = sub.iso_code {
-//!             println!("Subdivision: {}", code);
+//!     println!("Country: {}", city.country.iso_code.unwrap_or("Unknown"));
+//!     for subdivision in &city.subdivisions {
+//!         if let Some(name) = subdivision.names.english {
+//!             println!("{name}");
 //!         }
-//!     }
-//! }
-//!
-//! // Country-only lookup (smaller/faster)
-//! let result = reader.lookup(ip)?;
-//! if let Some(country) = result.decode::<geoip2::Country>()? {
-//!     if let Some(name) = country.country.names.english {
-//!         println!("Country: {}", name);
 //!     }
 //! }
 //! # Ok(())
@@ -61,21 +35,13 @@ use std::marker::PhantomData;
 use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Maximum number of subdivisions accepted while deserializing the built-in
-/// City and Enterprise schemas.
+/// Maximum number of subdivisions that [`City`] and [`Enterprise`] accept
+/// when deserializing a record in any Serde format.
 ///
-/// Geographic records ordinarily contain only a small administrative
-/// hierarchy. This input constraint applies to every Serde format, not only
-/// MaxMind DB. The record fields remain public `Vec`s, so callers may still
-/// construct and serialize a value above the limit; deserializing it again will
-/// fail. Custom schemas should likewise apply a semantic limit to collection
-/// fields when decoding data that is not trusted.
-///
-/// An otherwise valid oversized MMDB list that reaches this visitor is reported
-/// as [`crate::MaxMindDbError::Decoding`]. Malformed input may instead produce
-/// [`crate::MaxMindDbError::InvalidDatabase`], and decoder-wide limits reported
-/// as [`crate::MaxMindDbError::ResourceLimit`] take precedence. Other Serde
-/// formats report their own deserializer error type.
+/// You can construct and serialize a longer vector, but reading it back
+/// will fail. The MaxMind DB reader returns [`crate::MaxMindDbError::Decoding`]
+/// if this check fails. Malformed data or a decoder limit can cause an
+/// earlier error.
 pub const MAX_SUBDIVISIONS: usize = 32;
 
 #[cold]
@@ -144,31 +110,27 @@ where
     deserializer.deserialize_seq(SubdivisionsVisitor(PhantomData))
 }
 
-/// Localized names for geographic entities.
+/// Names in each available language.
 ///
-/// Contains name translations in the languages supported by MaxMind databases.
-/// Access names directly via fields like `names.english` or `names.german`.
-/// Each field is `Option<&str>` - `None` if not available in that language.
+/// Each field borrows a name from the database or holds `None` if the
+/// translation is missing. Use [`Option::or`] to choose a fallback language.
 ///
 /// # Example
 ///
 /// ```
-/// use maxminddb::{Reader, geoip2};
-/// use std::net::IpAddr;
+/// use maxminddb::{geoip2, Reader};
 ///
-/// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-/// let ip: IpAddr = "89.160.20.128".parse().unwrap();
-/// let result = reader.lookup(ip).unwrap();
-///
-/// if let Some(city) = result.decode::<geoip2::City>().unwrap() {
-///     // Access names directly - Option<&str>
-///     if let Some(name) = city.city.names.english {
-///         println!("City (en): {}", name);
-///     }
-///     if let Some(name) = city.city.names.german {
-///         println!("City (de): {}", name);
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+/// let result = reader.lookup("89.160.20.128".parse()?)?;
+/// if let Some(city) = result.decode::<geoip2::City>()? {
+///     let names = city.city.names;
+///     if let Some(name) = names.german.or(names.english) {
+///         println!("{name}");
 ///     }
 /// }
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Names<'a> {
@@ -204,7 +166,7 @@ pub struct Names<'a> {
 }
 
 impl Names<'_> {
-    /// Returns true if all name fields are `None`.
+    /// Returns `true` if every name is `None`.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.german.is_none()
@@ -221,7 +183,7 @@ impl Names<'_> {
 macro_rules! impl_is_empty_via_default {
     ($ty:ty) => {
         impl $ty {
-            /// Returns true if all fields are empty/None.
+            /// Returns `true` if every field has its default value.
             #[must_use]
             pub fn is_empty(&self) -> bool {
                 *self == Self::default()
@@ -230,11 +192,10 @@ macro_rules! impl_is_empty_via_default {
     };
 }
 
-/// GeoIP2/GeoLite2 Country database record.
+/// A GeoIP2 or GeoLite2 Country record.
 ///
-/// Contains country-level geolocation data for an IP address. This is the
-/// simplest geolocation record type, suitable when you only need country
-/// information.
+/// You can also use this type to read the country-level fields of a [`City`]
+/// record.
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct Country<'a> {
     /// Continent data for the IP address.
@@ -250,16 +211,13 @@ pub struct Country<'a> {
     /// Country represented by users of this IP (e.g., military base or embassy).
     #[serde(default, skip_serializing_if = "country::RepresentedCountry::is_empty")]
     pub represented_country: country::RepresentedCountry<'a>,
-    /// Various traits associated with the IP address.
+    /// Network traits for the IP address.
     #[serde(default, skip_serializing_if = "country::Traits::is_empty")]
     pub traits: country::Traits,
 }
 
-/// GeoIP2/GeoLite2 City database record.
-///
-/// Contains city-level geolocation data including location coordinates,
-/// postal code, subdivisions (states/provinces), and country information.
-/// This is the most comprehensive free geolocation record type.
+/// A GeoIP2 or GeoLite2 City record, including country, subdivisions,
+/// postal code, and approximate coordinates.
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct City<'a> {
     /// City data for the IP address.
@@ -294,16 +252,15 @@ pub struct City<'a> {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub subdivisions: Vec<city::Subdivision<'a>>,
-    /// Various traits associated with the IP address.
+    /// Network traits for the IP address.
     #[serde(default, skip_serializing_if = "city::Traits::is_empty")]
     pub traits: city::Traits,
 }
 
-/// GeoIP2 Enterprise database record.
+/// A GeoIP2 Enterprise record.
 ///
-/// Contains all City data plus additional confidence scores and traits.
-/// Enterprise records include confidence values (0-100) indicating MaxMind's
-/// certainty about the accuracy of each field.
+/// Includes confidence scores for the city, country, postal code, and
+/// subdivisions, as well as network information in [`traits`](Self::traits).
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct Enterprise<'a> {
     /// City data with confidence score.
@@ -394,8 +351,8 @@ pub struct AnonymousIp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_anonymous: Option<bool>,
     /// True if the IP is registered to an anonymous VPN provider.
-    /// Note: If a VPN provider does not register subnets under names associated
-    /// with them, we will likely only flag their IP ranges using `is_hosting_provider`.
+    /// If a VPN provider registers a subnet under an unrelated name,
+    /// only [`is_hosting_provider`](Self::is_hosting_provider) may be set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_anonymous_vpn: Option<bool>,
     /// True if the IP belongs to a hosting or VPN provider.
@@ -494,10 +451,7 @@ pub mod country {
 
     impl_is_empty_via_default!(Country<'_>);
 
-    /// Represented country data.
-    ///
-    /// The represented country is the country represented by something like a
-    /// military base or embassy.
+    /// The country represented by an entity such as an embassy or military base.
     #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
     pub struct RepresentedCountry<'a> {
         /// GeoNames ID for the represented country.
@@ -558,9 +512,8 @@ pub mod city {
     /// Location data for an IP address.
     #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
     pub struct Location<'a> {
-        /// Approximate accuracy radius in kilometers around the coordinates.
-        /// This is the radius where we have a 67% confidence that the device
-        /// using the IP address resides within.
+        /// Accuracy radius in kilometers around the reported coordinates.
+        /// MaxMind has 67% confidence that the device is within this radius.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub accuracy_radius: Option<u16>,
         /// Approximate latitude of the location. This value is not precise and
@@ -667,9 +620,8 @@ pub mod enterprise {
     /// Location data for an IP address.
     #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
     pub struct Location<'a> {
-        /// Approximate accuracy radius in kilometers around the coordinates.
-        /// This is the radius where we have a 67% confidence that the device
-        /// using the IP address resides within.
+        /// Accuracy radius in kilometers around the reported coordinates.
+        /// MaxMind has 67% confidence that the device is within this radius.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub accuracy_radius: Option<u16>,
         /// Approximate latitude of the location. This value is not precise and

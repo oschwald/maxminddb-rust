@@ -63,18 +63,20 @@ impl LookupIndex {
     }
 }
 
-/// A reader for the MaxMind DB format. The lifetime `'data` is tied to the
-/// lifetime of the underlying buffer holding the contents of the database file.
+/// An open MaxMind DB database.
 ///
-/// The `Reader` supports both file-based and memory-mapped access to MaxMind
-/// DB files, including GeoIP2 and GeoLite2 databases.
+/// Use [`open_readfile()`](Self::open_readfile) to read a file, or
+/// [`from_source()`](Self::from_source) for a buffer you already have.
+/// The `mmap` feature also provides `Reader::open_mmap()`.
 ///
-/// # Features
+/// The reader holds the source `S` and builds a prefix index when it opens
+/// the database. The index uses 1,280 bytes to skip up to eight tree levels
+/// for IPv4 and 80 bytes to skip up to four for IPv6. Reuse the reader
+/// across lookups. Results and borrowed fields can live as long as the
+/// reader.
 ///
-/// - **`mmap`**: Enable memory-mapped file access for better performance
-/// - **`unsafe-str-decode`**: Skip UTF-8 validation when deserializing trusted
-///   database strings into Rust `str` or `String` values. Cross-runtime format
-///   adapters should prefer [`crate::deserialize_any_with_raw_strings()`].
+/// Opening a database checks the metadata and layout. Call
+/// [`verify()`](Self::verify) to check the tree and the records it references.
 pub struct Reader<S: AsRef<[u8]>> {
     pub(crate) buf: S,
     /// Database metadata.
@@ -112,13 +114,12 @@ impl<S: AsRef<[u8]>> std::fmt::Debug for Reader<S> {
 
 #[cfg(feature = "mmap")]
 impl Reader<Mmap> {
-    /// Open a MaxMind DB database file by memory mapping it.
+    /// Opens a read-only memory mapping of the database file.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that the database file is not modified or
-    /// truncated while the `Reader` exists. Modifying or truncating the
-    /// file while it is memory-mapped will result in undefined behavior.
+    /// You must ensure that no process modifies or truncates the file while
+    /// the reader exists. Either operation can cause undefined behavior.
     ///
     /// # Example
     ///
@@ -141,7 +142,10 @@ impl Reader<Mmap> {
 }
 
 impl Reader<Vec<u8>> {
-    /// Open a MaxMind DB database file by loading it into memory.
+    /// Reads the entire database file into memory.
+    ///
+    /// The reader owns the bytes. You can close, replace, or remove the file
+    /// after this call returns.
     ///
     /// # Example
     ///
@@ -156,16 +160,18 @@ impl Reader<Vec<u8>> {
 }
 
 impl<'de, S: AsRef<[u8]>> Reader<S> {
-    /// Open a MaxMind DB database from anything that implements AsRef<[u8]>.
+    /// Opens a database from a source that implements `AsRef<[u8]>`.
     ///
-    /// A small immutable prefix index is built automatically. Its tables use
-    /// 1,280 bytes for IPv4 and 80 bytes for IPv6. Decoding stays lazy, and
-    /// the reader can still be shared across threads.
+    /// Pass an owned buffer such as a `Vec<u8>` or borrow a slice with
+    /// `Reader::from_source(&buf[..])`. The reader keeps the source without
+    /// copying the database. You can share the reader between threads if
+    /// the source implements `Sync`.
     ///
-    /// The source's `as_ref()` should return the same bytes on every call. If
-    /// it later returns a slice that no longer covers the whole data section,
-    /// decoding a record returns an `InvalidDatabase` error, and other
-    /// operations on a shorter slice, such as lookups, may panic.
+    /// A custom source must return the same bytes on every call to
+    /// `as_ref()`. If a later slice no longer covers the data section,
+    /// decoding a record returns [`MaxMindDbError::InvalidDatabase`].
+    /// Other operations, including tree traversal, may panic on a shorter
+    /// slice.
     ///
     /// # Example
     ///
@@ -181,8 +187,18 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         let data_section_end = metadata_marker_start(metadata_start)?;
         let metadata_bytes = &buf.as_ref()[metadata_start..];
         let mut type_decoder = decoder::Decoder::for_metadata(metadata_bytes);
-        let metadata = Metadata::deserialize(&mut type_decoder)
-            .map_err(|error| error.with_invalid_database_offset_base(metadata_start))?;
+        let metadata = match Metadata::deserialize(&mut type_decoder) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                // Keep the original error unless we can identify an unsupported version.
+                if let Ok(Some(major)) =
+                    decoder::Decoder::for_metadata(metadata_bytes).metadata_major_version()
+                {
+                    validate_major_version(major)?;
+                }
+                return Err(error.with_invalid_database_offset_base(metadata_start));
+            }
+        };
         validate_metadata_for_reader(&metadata)?;
 
         let search_tree_size =
@@ -221,68 +237,55 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         Ok(reader)
     }
 
-    /// Returns database metadata.
-    ///
-    /// Metadata is validated when the reader is created and exposed by
-    /// reference so it cannot be mutated independently of cached reader state.
+    /// Returns the metadata the reader checked when opening the database.
     #[inline]
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }
 
-    /// Lookup an IP address in the database.
+    /// Looks up an IP address without decoding the record.
     ///
-    /// Returns a [`LookupResult`] that can be used to:
-    /// - Check if data exists with [`has_data()`](LookupResult::has_data)
-    /// - Get the network containing the IP with [`network()`](LookupResult::network)
-    /// - Decode the full record with [`decode()`](LookupResult::decode)
-    /// - Decode a specific path with [`decode_path()`](LookupResult::decode_path)
+    /// A miss is a successful lookup. [`LookupResult::has_data()`] returns
+    /// `false`, and [`LookupResult::network()`] gives the range with no data.
+    /// For a match, use [`LookupResult::decode()`] to read a record or
+    /// [`LookupResult::decode_path()`] to read a field.
     ///
     /// # Errors
     ///
     /// Returns [`MaxMindDbError::InvalidInput`] for an IPv6 address in an
     /// IPv4-only database. Returns [`MaxMindDbError::InvalidDatabase`] if the
-    /// search tree is corrupt, for example if it contains a cycle, or if the
-    /// record points outside the data section.
+    /// lookup uses all address bits without reaching a leaf or if the record
+    /// points outside the data section.
     ///
     /// # Examples
     ///
-    /// Basic city lookup:
+    /// Read the English city name if the record includes one.
+    ///
     /// ```
-    /// # use maxminddb::geoip2;
-    /// # use std::net::IpAddr;
-    /// # fn main() -> Result<(), maxminddb::MaxMindDbError> {
-    /// let reader = maxminddb::Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// use maxminddb::{geoip2, Reader};
     ///
-    /// let ip: IpAddr = "89.160.20.128".parse().unwrap();
-    /// let result = reader.lookup(ip)?;
-    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let result = reader.lookup("89.160.20.128".parse()?)?;
     /// if let Some(city) = result.decode::<geoip2::City>()? {
-    ///     // Access nested structs directly - no Option unwrapping needed
     ///     if let Some(name) = city.city.names.english {
-    ///         println!("City: {}", name);
+    ///         println!("{name}");
     ///     }
-    /// } else {
-    ///     println!("No data found for IP {}", ip);
     /// }
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// Selective field access:
+    /// You can also borrow a single field from the database.
+    ///
     /// ```
-    /// # use maxminddb::{path, Reader};
-    /// # use std::net::IpAddr;
-    /// # fn main() -> Result<(), maxminddb::MaxMindDbError> {
-    /// let reader = Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb")?;
-    /// let ip: IpAddr = "89.160.20.128".parse().unwrap();
+    /// use maxminddb::{path, Reader};
     ///
-    /// let result = reader.lookup(ip)?;
-    /// let country_code: Option<String> = result.decode_path(&path!["country", "iso_code"])?;
-    ///
-    /// println!("Country: {:?}", country_code);
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let result = reader.lookup("89.160.20.128".parse()?)?;
+    /// let country: Option<&str> = result.decode_path(&path!["country", "iso_code"])?;
+    /// assert_eq!(country, Some("SE"));
     /// # Ok(())
     /// # }
     /// ```
@@ -316,31 +319,26 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         }
     }
 
-    /// Iterate over all networks in the database.
+    /// Iterates over the whole database.
     ///
-    /// This is a convenience method equivalent to calling [`within()`](Self::within)
-    /// with `0.0.0.0/0` for IPv4-only databases or `::/0` for IPv6 databases.
+    /// This calls [`within()`](Self::within) with `0.0.0.0/0` for an IPv4
+    /// database or `::/0` for an IPv6 database. By default, the iterator
+    /// skips IPv4 aliases and networks without a record. See [`WithinOptions`].
     ///
-    /// # Arguments
+    /// # Example
     ///
-    /// * `options` - Controls which networks are yielded. Use [`Default::default()`]
-    ///   for standard behavior.
+    /// Print the first ten networks with data.
     ///
-    /// # Examples
-    ///
-    /// Iterate over all networks with default options:
     /// ```
-    /// use maxminddb::{geoip2, Reader};
+    /// use maxminddb::Reader;
     ///
-    /// let reader = Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-    ///
-    /// let mut count = 0;
-    /// for result in reader.networks(Default::default()).unwrap() {
-    ///     let lookup = result.unwrap();
-    ///     count += 1;
-    ///     if count >= 10 { break; }
+    /// # fn main() -> Result<(), maxminddb::MaxMindDbError> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// for result in reader.networks(Default::default())?.take(10) {
+    ///     println!("{}", result?.network()?);
     /// }
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn networks(&'de self, options: WithinOptions) -> Result<Within<'de, S>, MaxMindDbError> {
         let cidr = if self.metadata.ip_version == 6 {
@@ -351,71 +349,62 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         self.within(cidr, options)
     }
 
-    /// Iterate over database networks matching a CIDR range.
+    /// Iterates over whole database networks that overlap a CIDR range.
     ///
-    /// Returns an iterator that yields [`LookupResult`] for networks that overlap
-    /// the range in the database's search-tree address space, subject to `options`.
-    /// Results are not clipped to the requested range. If the range is inside a
-    /// larger database network in that address space, the iterator can yield that
-    /// enclosing network.
+    /// If the requested range lies inside a larger network, the iterator
+    /// returns that network in full. By default, it skips aliases and
+    /// networks without a record, but includes empty maps and arrays.
+    /// See [`WithinOptions`] to change these defaults.
     ///
-    /// In IPv6 databases, IPv4 CIDRs are searched under `::/96`. Iteration reports
-    /// networks in that IPv4 subtree as IPv4, even for an IPv6 CIDR. If the search
-    /// reaches a record before the IPv4 subtree, the result remains IPv6. Returned
-    /// networks therefore need not share the CIDR's address family. IPv4-only
-    /// databases reject IPv6 CIDRs.
+    /// In an IPv6 database, the reader searches for IPv4 addresses under
+    /// `::/96`. The iterator reports networks in that subtree as IPv4 even
+    /// if you requested an IPv6 range. If the search reaches a record
+    /// before the subtree begins, it reports an IPv6 network even for an
+    /// IPv4 query.
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `cidr` - The CIDR range to iterate over.
-    /// * `options` - Controls which networks are yielded. Use [`Default::default()`]
-    ///   for standard behavior (skip aliases, skip networks without data, include
-    ///   empty values).
+    /// An IPv6 range in an IPv4-only database returns
+    /// [`MaxMindDbError::InvalidInput`]. Check each item for errors during
+    /// iteration. See [`Within`] for when iteration stops.
     ///
     /// # Examples
     ///
-    /// Iterate over all IPv4 networks:
+    /// Print the English city names for a subnet.
+    ///
     /// ```
-    /// use ipnetwork::IpNetwork;
     /// use maxminddb::{geoip2, Reader};
     ///
-    /// let reader = Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-    ///
-    /// let ipv4_all = IpNetwork::V4("0.0.0.0/0".parse().unwrap());
-    /// let mut count = 0;
-    /// for result in reader.within(ipv4_all, Default::default()).unwrap() {
-    ///     let lookup = result.unwrap();
-    ///     let network = lookup.network().unwrap();
-    ///     let city: geoip2::City = lookup.decode().unwrap().unwrap();
-    ///     let city_name = city.city.names.english;
-    ///     println!("Network: {}, City: {:?}", network, city_name);
-    ///     count += 1;
-    ///     if count >= 10 { break; } // Limit output for example
-    /// }
-    /// ```
-    ///
-    /// Search within a specific subnet:
-    /// ```
-    /// use ipnetwork::IpNetwork;
-    /// use maxminddb::{geoip2, Reader};
-    ///
-    /// let reader = Reader::open_readfile(
-    ///     "test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
-    ///
-    /// let subnet = IpNetwork::V4("192.168.0.0/16".parse().unwrap());
-    /// for result in reader.within(subnet, Default::default()).unwrap() {
-    ///     match result {
-    ///         Ok(lookup) => {
-    ///             let network = lookup.network().unwrap();
-    ///             println!("Found: {}", network);
-    ///         }
-    ///         Err(e) => eprintln!("Error: {}", e),
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let subnet = "89.160.20.0/24".parse()?;
+    /// for result in reader.within(subnet, Default::default())? {
+    ///     let lookup = result?;
+    ///     if let Some(city) = lookup.decode::<geoip2::City>()? {
+    ///         println!("{}: {:?}", lookup.network()?, city.city.names.english);
     ///     }
     /// }
+    /// # Ok(())
+    /// # }
     /// ```
     ///
-    /// A requested range inside a larger database network returns that network:
+    /// Use `0.0.0.0/0` to visit the entire IPv4 range.
+    ///
+    /// ```
+    /// use maxminddb::Reader;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let range = "0.0.0.0/0".parse()?;
+    /// for result in reader.within(range, Default::default())? {
+    ///     println!("{}", result?.network()?);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A single address can match a larger network.
+    ///
     /// ```
     /// use maxminddb::Reader;
     ///
@@ -429,7 +418,8 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     /// assert!(results.next().is_none());
     /// ```
     ///
-    /// IPv6 CIDRs can return IPv4 networks, and IPv4 CIDRs can return IPv6 networks:
+    /// These queries return a network in the other address family.
+    ///
     /// ```
     /// use maxminddb::Reader;
     ///
@@ -445,9 +435,9 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     /// }
     /// ```
     ///
-    /// Include networks without data:
+    /// Find networks without records.
+    ///
     /// ```
-    /// use ipnetwork::IpNetwork;
     /// use maxminddb::{Reader, WithinOptions};
     ///
     /// let reader = Reader::open_readfile(
@@ -733,35 +723,33 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         Ok(resolved)
     }
 
-    /// Performs comprehensive validation of the MaxMind DB file.
+    /// Checks the database structure and the records reachable from the tree.
     ///
-    /// This method validates:
-    /// - Metadata section: format versions, required fields, and value constraints,
-    ///   plus the same value checks as the data section
-    /// - Search tree: traverses all networks to verify tree structure integrity
-    /// - Data section separator: validates the 16-byte separator between tree and data
-    /// - Data section: verifies all data records referenced by the search tree,
-    ///   including that no pointer points to another pointer and that every
-    ///   map key is a string, inline or behind one pointer
+    /// Use this after downloading or generating a database. Opening a reader
+    /// does not run this check. Verification walks the tree and keeps track
+    /// of distinct record offsets and pointer targets. On large databases this
+    /// can take time and memory.
     ///
-    /// The verifier is stricter than the MaxMind DB specification and may return
-    /// errors on some databases that are still readable by normal operations.
-    /// This method is useful for:
-    /// - Validating database files after download or generation
-    /// - Debugging database corruption issues
-    /// - Ensuring database integrity in critical applications
+    /// The reader checks the metadata, the search tree, the 16 zero bytes
+    /// between the tree and the data section, and the records the tree
+    /// references. In both metadata and records, map keys must be UTF-8
+    /// strings, inline or behind one pointer. A pointer cannot target another
+    /// pointer.
     ///
-    /// Note: Verification traverses the entire database and retains visited data
-    /// offsets for the duration of the call. It may be slow and use memory
-    /// proportional to the number of distinct referenced values on large files.
-    /// Verification validates each shared target once. For each metadata or
-    /// data section, it permits up to eight times the section's byte length in
-    /// work units: one per visited value and one per string byte validated.
-    /// Exceeding this allowance returns [`MaxMindDbError::ResourceLimit`],
-    /// bounding repeated scans of overlapping payloads. Later deserialization
-    /// independently applies the per-operation container and payload limits
-    /// documented on [`crate::LookupResult::decode()`]. The method is
-    /// thread-safe and can be called on an active Reader.
+    /// # Limits and errors
+    ///
+    /// - Verification allows 128 levels of nesting. Each map, array, and
+    ///   pointer counts as one level, even when the target was checked
+    ///   earlier. Deeper values return [`MaxMindDbError::InvalidDatabase`].
+    /// - For each of the metadata and data sections, the work limit is eight
+    ///   times the section length in bytes. Each visited value and each
+    ///   string byte checked costs one unit. Exceeding this limit returns
+    ///   [`MaxMindDbError::ResourceLimit`].
+    ///
+    /// Verification and [`LookupResult::decode()`] have different limits.
+    /// A record can fit the 512-level decode limit and fail verification.
+    /// Conversely, a verified record can still exceed the decoder's limits
+    /// when it expands shared values or fail to match your Rust type.
     ///
     /// # Example
     ///
@@ -922,13 +910,17 @@ fn validate_record_size(record_size: u16) -> Result<(), MaxMindDbError> {
     }
 }
 
-fn validate_metadata_for_reader(metadata: &Metadata) -> Result<(), MaxMindDbError> {
-    if metadata.binary_format_major_version != 2 {
+fn validate_major_version(major: u16) -> Result<(), MaxMindDbError> {
+    if major != 2 {
         return Err(MaxMindDbError::invalid_database(format!(
-            "binary_format_major_version - Expected: 2 Actual: {}",
-            metadata.binary_format_major_version
+            "binary_format_major_version - Expected: 2 Actual: {major}"
         )));
     }
+    Ok(())
+}
+
+fn validate_metadata_for_reader(metadata: &Metadata) -> Result<(), MaxMindDbError> {
+    validate_major_version(metadata.binary_format_major_version)?;
     // Minor format versions are intended to be forward-compatible.
     if metadata.ip_version != 4 && metadata.ip_version != 6 {
         return Err(MaxMindDbError::invalid_database(format!(
@@ -1050,19 +1042,17 @@ fn find_address_in_tree_v4<R: SearchTreeRecord>(
     node_count: usize,
     ip: u32,
 ) -> (usize, usize) {
+    debug_assert!(start_depth < 32);
     let mut node = start_node;
-    let mut prefix_len = 32;
-
+    let mut bits = ip << start_depth;
     for i in start_depth..32 {
         if node >= node_count {
-            prefix_len = i;
-            break;
+            return (node, i);
         }
-        let bit = ((ip >> (31 - i)) & 1) as usize;
-        node = R::read_node(buf, node, bit);
+        node = R::read_node(buf, node, (bits >> 31) as usize);
+        bits <<= 1;
     }
-
-    (node, prefix_len)
+    (node, 32)
 }
 
 #[inline(always)]
@@ -1153,6 +1143,48 @@ mod tests {
             if has_ipv6 {
                 let depth = max_depth(&reader.lookup_index.ipv6[..]);
                 assert_eq!(depth, Some(LOOKUP_INDEX_BITS_V6 as u8), "{family}");
+            }
+        }
+    }
+
+    #[test]
+    fn ipv4_walk_matches_bitwise_reference() {
+        fn reference(reader: &Reader<Vec<u8>>, ip: u32) -> (usize, usize) {
+            let mut node = reader.ipv4_start;
+            for depth in 0..32 {
+                if node >= reader.node_count {
+                    return (node, depth);
+                }
+                let bit = (ip >> (31 - depth)) & 1;
+                node = reader.read_node(node, bit as usize);
+            }
+            (node, 32)
+        }
+
+        for bits in TEST_RECORD_SIZES {
+            for family in ["ipv4", "mixed"] {
+                let name = format!("MaxMind-DB-test-{family}-{bits}.mmdb");
+                let indexed = open_test_reader(&name);
+                let direct = open_test_reader(&name).without_lookup_index();
+                let mut addresses = vec![0, u32::MAX];
+                addresses.extend((0..32).map(|bit| 1u32 << bit));
+                addresses.extend((0..32).map(|bit| u32::MAX >> bit));
+                let options = WithinOptions::default().include_networks_without_data();
+                for result in indexed.networks(options).unwrap() {
+                    if let IpNetwork::V4(n) = result.unwrap().network().unwrap() {
+                        addresses.extend([u32::from(n.network()), u32::from(n.broadcast())]);
+                    }
+                }
+                for ip in addresses {
+                    let expected = reference(&indexed, ip);
+                    for reader in [&indexed, &direct] {
+                        assert_eq!(
+                            reader.find_address_in_tree_v4(ip),
+                            expected,
+                            "{name}: {ip:x}"
+                        );
+                    }
+                }
             }
         }
     }
