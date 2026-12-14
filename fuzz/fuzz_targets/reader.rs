@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use libfuzzer_sys::fuzz_target;
-use maxminddb::{LookupResult, PathElement, Reader, WithinOptions};
+use maxminddb::{path, LookupResult, Reader, WithinOptions};
 
 mod common;
 
@@ -14,9 +14,11 @@ const MAX_DECODED_OFFSETS: usize = 64;
 
 // The mixed database has an IPv6 tree with an IPv4 subtree, so patches also
 // reach the IPv6 index and the IPv4 index built below the IPv4 start node.
-const SEED_DATABASES: [&[u8]; 2] = [
+// The decoder database adds nested maps and arrays for path lookups.
+const SEED_DATABASES: [&[u8]; 3] = [
     include_bytes!("../../test-data/test-data/MaxMind-DB-test-ipv4-24.mmdb"),
     include_bytes!("../../test-data/test-data/MaxMind-DB-test-mixed-24.mmdb"),
+    include_bytes!("../../test-data/test-data/MaxMind-DB-test-decoder.mmdb"),
 ];
 
 fn exercise_lookup(lookup: &LookupResult<'_, &[u8]>, decoded: &mut HashSet<usize>) {
@@ -32,11 +34,9 @@ fn exercise_lookup(lookup: &LookupResult<'_, &[u8]>, decoded: &mut HashSet<usize
     let _ = lookup.decode::<common::FuzzRecord>();
     let _ = lookup.decode::<common::FuzzEnum>();
 
-    let map_path = [PathElement::Key("country"), PathElement::Key("iso_code")];
-    let _ = lookup.decode_path::<common::FuzzValue>(&map_path);
-
-    let array_path = [PathElement::Key("array"), PathElement::Index(0)];
-    let _ = lookup.decode_path::<common::FuzzValue>(&array_path);
+    let _ = lookup.decode_path::<&str>(&path!["ip"]);
+    let _ = lookup.decode_path::<common::FuzzValue>(&path!["array", 0]);
+    let _ = lookup.decode_path::<u32>(&path!["map", "mapX", "arrayX", 1]);
 }
 
 fn exercise_database(data: &[u8], address_seed: &[u8]) {
