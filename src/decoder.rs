@@ -541,8 +541,10 @@ impl<'de> Decoder<'de> {
     ) -> DecodeResult<V::Value> {
         match self.decode_any_value::<RAW_STRINGS>()? {
             Value::Any { prev_ptr } => {
-                // Pointer dereference - track depth
-                self.enter_nested()?;
+                if let Err(error) = self.enter_nested() {
+                    self.current_ptr = prev_ptr;
+                    return Err(error);
+                }
                 let res = self.decode_any_impl::<RAW_STRINGS, V>(visitor);
                 self.exit_nested();
                 self.current_ptr = prev_ptr;
@@ -843,9 +845,9 @@ impl<'de> Decoder<'de> {
     /// Returns (size, type_num) and restores the position.
     pub(crate) fn peek_type(&mut self) -> DecodeResult<(usize, usize)> {
         let saved_ptr = self.current_ptr;
-        let result = self.size_and_type_following_pointers()?;
+        let result = self.size_and_type_following_pointers();
         self.current_ptr = saved_ptr;
-        Ok(result)
+        result
     }
 
     /// Consumes a map or array header in one pass, following a pointer if needed.
@@ -1026,28 +1028,23 @@ impl<'de> Decoder<'de> {
                 let new_ptr = self.decode_pointer(size);
                 let after_pointer = self.current_ptr;
                 self.current_ptr = new_ptr;
-                let (inner_size, inner_type) = self.size_and_type()?;
-                let result = if inner_type == TYPE_POINTER {
-                    Err(self.invalid_db_error("pointer points to another pointer"))
-                } else if inner_type == TYPE_STRING {
-                    let payload_result = self.count_identifier_payload(inner_size);
-                    match payload_result {
-                        Ok(()) => self.read_string_bytes(inner_size).map(Some),
-                        Err(error) => Err(error),
+                let result = match self.size_and_type() {
+                    Ok((_, TYPE_POINTER)) => {
+                        Err(self.invalid_db_error("pointer points to another pointer"))
                     }
-                } else {
-                    Ok(None)
+                    Ok((size, TYPE_STRING)) => self
+                        .count_identifier_payload(size)
+                        .and_then(|()| self.read_string_bytes(size))
+                        .map(Some),
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(error),
                 };
-                // decode_pointer(size) temporarily dereferences by moving current_ptr
-                // to new_ptr; after size_and_type/read_string_bytes on the pointed
-                // value, restoring current_ptr = after_pointer resumes parsing right
-                // after the original pointer bytes. When result is Ok(None), also
-                // reset current_ptr = saved_ptr so the non-string identifier can be
-                // parsed normally by the caller without consuming the pointer token.
-                self.current_ptr = after_pointer;
-                if matches!(result, Ok(None)) {
-                    self.current_ptr = saved_ptr;
-                }
+                // The caller retries a non-string with the general decoder.
+                self.current_ptr = if matches!(result, Ok(None)) {
+                    saved_ptr
+                } else {
+                    after_pointer
+                };
                 result
             }
             _ => {
@@ -2968,6 +2965,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn failed_enum_peek_restores_the_cursor() {
+        let mut decoder = Decoder::new(&[0x20, 99], 0);
+        let mut seq = super::ArrayAccess {
+            de: &mut decoder,
+            count: 2,
+        };
+        assert!(seq.next_element::<DataEnum>().is_err());
+        assert_eq!(seq.size_hint(), Some(1));
+        assert_eq!(decoder.offset(), 0);
+    }
+
+    #[test]
+    fn failed_identifier_pointer_resumes_after_the_pointer() {
+        let mut decoder = Decoder::new(&[0x20, 99, 0xa1, 42], 0);
+        assert!(RawIdentifierSeed.deserialize(&mut decoder).is_err());
+        assert_eq!(u16::deserialize(&mut decoder).unwrap(), 42);
+    }
+
+    #[test]
+    fn failed_pointer_at_depth_limit_restores_the_cursor() {
+        let mut decoder = Decoder::new(&[0x20, 99, 0xa1, 42], 0);
+        decoder.state = u32::from(super::MAXIMUM_DATA_STRUCTURE_DEPTH);
+        assert!(serde_json::Value::deserialize(&mut decoder).is_err());
+        assert_eq!(decoder.offset(), 2);
     }
 
     #[test]
