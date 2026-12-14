@@ -93,11 +93,12 @@ fuzz_target!(|data: &[u8]| {
     // Also interpret the input as byte patches against a valid tiny database.
     // This keeps enough structure intact for mutations to reach search-tree and
     // data-section decoding quickly, without needing a checked-in corpus copy.
+    let (patches, _) = data.as_chunks::<3>();
     for seed in SEED_DATABASES {
         let mut database = seed.to_vec();
-        for patch in data.chunks_exact(3) {
-            let offset = usize::from(u16::from_be_bytes([patch[0], patch[1]])) % database.len();
-            database[offset] = patch[2];
+        for &[high, low, byte] in patches {
+            let offset = usize::from(u16::from_be_bytes([high, low])) % database.len();
+            database[offset] = byte;
         }
         exercise_database(&database, data);
     }
