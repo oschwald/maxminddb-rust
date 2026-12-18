@@ -108,9 +108,16 @@ This can take some time and memory on large databases.
 
 ### String validation
 
-Leave `unsafe-str-decode` disabled unless you trust the database and know
-its strings are valid UTF-8. With this feature, decoding invalid UTF-8
-into a Rust string can cause undefined behavior.
+The `unsafe-str-decode` feature skips UTF-8 checks when decoding strings
+from the data section. With this feature, decoding invalid UTF-8 from a
+record into a Rust string can cause undefined behavior. Only enable it for
+databases you trust.
+
+The reader still checks the metadata strings it decodes, so opening a
+database does not rely on that trust. `reader.verify()?` checks every string
+in the metadata and in the records the tree references. You can call it
+before the first lookup. Its result holds only while the database bytes
+stay unchanged.
 
 If you are writing a language binding, see
 [`deserialize_any_with_raw_strings()`](https://docs.rs/maxminddb/latest/maxminddb/fn.deserialize_any_with_raw_strings.html).
