@@ -1,5 +1,13 @@
 # Change Log
 
+## Unreleased
+
+- With `unsafe-str-decode`, the reader now checks the UTF-8 of the metadata
+  strings it decodes. Opening a database with invalid UTF-8 in its metadata
+  returns `InvalidDatabase`. Previously, this was undefined behavior, and
+  `Reader::verify()` could not prevent it because it needs an open reader.
+  Data-section strings still skip the check.
+
 ## 0.34.0 - 2026-12-13
 
 If you write custom databases or implement Serde visitors, see the

@@ -76,10 +76,12 @@
 //!
 //! - `mmap` adds `Reader::open_mmap()` for memory-mapped files. The file must
 //!   stay unchanged while the reader exists.
-//! - `unsafe-str-decode` skips UTF-8 checks when decoding strings into Rust
-//!   `str` or `String` values. Only enable it for trusted databases with
-//!   valid UTF-8. Invalid strings can cause undefined behavior, even when
-//!   opening a database to read its metadata.
+//! - `unsafe-str-decode` skips UTF-8 checks when decoding data-section
+//!   strings into Rust `str` or `String` values. Only enable it for trusted
+//!   databases. Invalid UTF-8 in a record can cause undefined behavior.
+//!   The reader still checks the metadata strings it decodes, so opening a
+//!   database does not rely on that trust. [`Reader::verify()`] checks
+//!   every string, and you can call it before the first lookup.
 //!
 //! For language bindings that validate strings during conversion, see
 //! [`deserialize_any_with_raw_strings()`].

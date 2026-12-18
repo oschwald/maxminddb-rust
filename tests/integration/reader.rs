@@ -592,3 +592,59 @@ fn test_reader_reads_languages_when_present() {
     assert_eq!(reader.metadata().languages, vec!["en", "zh"]);
     reader.verify().unwrap();
 }
+
+/// Replaces the only occurrence of `from` in `bytes` with `to`.
+fn replace_unique_bytes(bytes: &mut Vec<u8>, from: &[u8], to: &[u8]) {
+    let mut matches = bytes
+        .windows(from.len())
+        .enumerate()
+        .filter(|(_, w)| *w == from);
+    let (offset, _) = matches.next().unwrap();
+    assert!(matches.next().is_none());
+    bytes.splice(offset..offset + from.len(), to.iter().copied());
+}
+
+// Opening a database must check metadata strings even with unsafe-str-decode,
+// because verify() can only run after the reader exists.
+#[test]
+fn test_reader_rejects_invalid_utf8_in_metadata() {
+    let cases: [(&[u8], &[u8]); 5] = [
+        // database_type value
+        (b"\x44Test", b"\x44T\xffst"),
+        // description value
+        (b"\x4dTest Database", b"\x4dTest\xffDatabase"),
+        // description key
+        (b"\x42en\x4d", b"\x42\xffn\x4d"),
+        // languages element
+        (b"\x42zh", b"\x42z\xff"),
+        // A repeated description key fails on its UTF-8 before the
+        // duplicate check can put the key into the error message.
+        (
+            b"\xe1\x42en\x4dTest Database",
+            b"\xe2\x42\xffn\x41a\x42\xffn\x41b",
+        ),
+    ];
+    for (from, to) in cases {
+        let mut bytes = one_node_database(Some(&["en", "zh"]));
+        replace_unique_bytes(&mut bytes, from, to);
+        let err = Reader::from_source(bytes).unwrap_err();
+        assert!(
+            matches!(&err, MaxMindDbError::InvalidDatabase { message, .. }
+                if message.contains("invalid UTF-8")),
+            "{to:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn test_verify_rejects_invalid_utf8_in_data_section() {
+    let mut bytes = std::fs::read("test-data/test-data/MaxMind-DB-test-decoder.mmdb").unwrap();
+    replace_unique_bytes(&mut bytes, "☯".as_bytes(), b"\xff\x98\xaf");
+    let reader = Reader::from_source(bytes).unwrap();
+    let err = reader.verify().unwrap_err();
+    assert!(
+        matches!(&err, MaxMindDbError::InvalidDatabase { message, .. }
+            if message.contains("invalid UTF-8")),
+        "{err:?}"
+    );
+}

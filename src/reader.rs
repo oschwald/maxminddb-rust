@@ -736,6 +736,12 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     /// strings, inline or behind one pointer. A pointer cannot target another
     /// pointer.
     ///
+    /// Verification checks every string it visits for valid UTF-8, with or
+    /// without the `unsafe-str-decode` feature. With that feature, lookups
+    /// skip this check, so run verification first if you do not trust the
+    /// database. The result holds only while the source bytes stay
+    /// unchanged.
+    ///
     /// # Limits and errors
     ///
     /// - Verification allows 128 levels of nesting. Each map, array, and

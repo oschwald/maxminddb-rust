@@ -775,7 +775,25 @@ impl<'de> Decoder<'de> {
         let new_offset = self.checked_offset(size, "string")?;
         let bytes = self.slice(self.current_ptr, new_offset);
         self.current_ptr = new_offset;
-        string_from_bytes(bytes).ok_or_else(|| self.invalid_db_error("invalid UTF-8 in string"))
+        self.string_from_bytes(bytes)
+            .ok_or_else(|| self.invalid_db_error("invalid UTF-8 in string"))
+    }
+
+    /// Converts string bytes to `str`, or returns `None` for invalid UTF-8.
+    ///
+    /// With `unsafe-str-decode`, data-section strings skip the UTF-8 check.
+    /// Metadata strings are always checked: `Reader::from_source()` decodes
+    /// them before `Reader::verify()` can check the database. The flag test
+    /// only exists in builds with the feature.
+    #[inline(always)]
+    fn string_from_bytes(&self, bytes: &'de [u8]) -> Option<&'de str> {
+        let skip_check = cfg!(feature = "unsafe-str-decode") && self.state & METADATA_MASK == 0;
+        if skip_check || is_ascii(bytes) {
+            // SAFETY: ASCII is valid UTF-8. With unsafe-str-decode, the caller
+            // must ensure that all data-section strings are valid UTF-8.
+            return Some(unsafe { std::str::from_utf8_unchecked(bytes) });
+        }
+        std::str::from_utf8(bytes).ok()
     }
 
     // ========== Navigation methods for path decoding and verification ==========
@@ -1934,16 +1952,6 @@ impl<'de> de::VariantAccess<'de> for MapVariantAccess<'_, 'de> {
     {
         de::Deserializer::deserialize_map(&mut *self.de, visitor)
     }
-}
-
-#[inline(always)]
-fn string_from_bytes(bytes: &[u8]) -> Option<&str> {
-    if cfg!(feature = "unsafe-str-decode") || is_ascii(bytes) {
-        // SAFETY: ASCII is valid UTF-8. With unsafe-str-decode, the caller
-        // must ensure that all strings in the database are valid UTF-8.
-        return Some(unsafe { std::str::from_utf8_unchecked(bytes) });
-    }
-    std::str::from_utf8(bytes).ok()
 }
 
 #[inline]
