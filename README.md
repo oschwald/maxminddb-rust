@@ -110,7 +110,8 @@ This can take some time and memory on large databases.
 
 Leave `unsafe-str-decode` disabled unless you trust the database and know
 its strings are valid UTF-8. With this feature, decoding invalid UTF-8
-into a Rust string can cause undefined behavior.
+into a Rust string can cause undefined behavior. The reader always checks
+the metadata strings it decodes.
 
 If you are writing a language binding, see
 [`deserialize_any_with_raw_strings()`](https://docs.rs/maxminddb/latest/maxminddb/fn.deserialize_any_with_raw_strings.html).

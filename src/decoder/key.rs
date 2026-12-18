@@ -74,7 +74,7 @@ impl<'de> Deserializer<'de> for KeyDeserializer<'_, 'de> {
         // A string consumes the full key, including the identifier allowance.
         // Let the decoder report errors at the original payload or pointer.
         if self.bytes.len() <= self.remaining as usize && !self.decoder.at_depth_limit() {
-            if let Some(key) = super::string_from_bytes(self.bytes) {
+            if let Some(key) = self.decoder.string_from_bytes(self.bytes) {
                 self.decoder.payload_remaining = self.remaining - self.bytes.len() as u32;
                 return visitor.visit_borrowed_str(key);
             }
