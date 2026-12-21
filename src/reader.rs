@@ -324,6 +324,11 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     /// database or `::/0` for an IPv6 database. By default, the iterator
     /// skips IPv4 aliases and networks without a record. See [`WithinOptions`].
     ///
+    /// A crafted file of tens of megabytes can block for a long time before
+    /// the iterator returns the next result, so a check between results cannot
+    /// stop it in time. If you do not trust the file, call
+    /// [`verify()`](Self::verify) first and iterate on a thread that can block.
+    ///
     /// # Example
     ///
     /// Print the first ten networks with data.
@@ -468,6 +473,7 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         let mut node = self.start_node(bit_count);
         let node_count = self.node_count;
         let has_ipv4_subtree = self.has_ipv4_subtree();
+        let remaining_visits = max_node_visits(node_count);
 
         let mut stack: Vec<WithinNode> = Vec::with_capacity(bit_count - prefix_len);
 
@@ -493,6 +499,7 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
                 has_ipv4_subtree,
                 stack,
                 options,
+                remaining_visits,
             });
         }
 
@@ -533,6 +540,7 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
             has_ipv4_subtree,
             stack,
             options,
+            remaining_visits,
         };
 
         Ok(within)
@@ -1043,7 +1051,7 @@ fn try_zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>, MaxMindDbError> 
 /// need more: IPv6 aliases share the IPv4 subtree, and some writers store
 /// identical subtrees once. The largest need measured in such databases was
 /// 19 times the node count. The minimum allows small databases to share more.
-fn max_node_visits(node_count: usize) -> u64 {
+pub(crate) fn max_node_visits(node_count: usize) -> u64 {
     (node_count as u64).saturating_mul(128).max(1 << 20)
 }
 
@@ -1241,7 +1249,7 @@ pub(crate) fn search_tree_too_deep_error() -> MaxMindDbError {
 /// Error for a walk that visits too many nodes because many branches lead to
 /// the same nodes. A valid tree can also share nodes.
 #[cold]
-fn too_many_visits_error() -> MaxMindDbError {
+pub(crate) fn too_many_visits_error() -> MaxMindDbError {
     MaxMindDbError::ResourceLimit {
         message: "visited too many search tree nodes".to_owned(),
         offset: None,
@@ -2335,6 +2343,129 @@ mod tests {
 
         let result = reader.lookup("1.1.1.1".parse().unwrap()).unwrap();
         assert_eq!(result.network().unwrap().to_string(), "1.0.0.0/8");
+    }
+
+    #[test]
+    fn test_network_iteration_limits_shared_nodes_with_data() {
+        for &bits in TEST_RECORD_SIZES {
+            let name = format!("MaxMind-DB-test-ipv4-{bits}.mmdb");
+            let original = open_test_reader(&name);
+            let record = original.node_count + DATA_SECTION_SEPARATOR_SIZE;
+            let reader = shared_node_reader(&original, 32, record);
+
+            for options in [
+                WithinOptions::default(),
+                WithinOptions::default().include_aliased_networks(),
+            ] {
+                let mut networks = reader.networks(options).unwrap();
+                let err = networks
+                    .by_ref()
+                    .take(max_node_visits(reader.node_count) as usize + 2)
+                    .find_map(Result::err)
+                    .expect("shared nodes should yield an error");
+                assert_too_many_visits(&err);
+                assert!(networks.next().is_none(), "{name}");
+            }
+            assert_too_many_visits(
+                &reader
+                    .within("0.0.0.0/1".parse().unwrap(), Default::default())
+                    .unwrap()
+                    .take(max_node_visits(reader.node_count) as usize + 2)
+                    .find_map(Result::err)
+                    .expect("shared nodes should yield an error"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_network_iteration_limits_shared_nodes_without_data() {
+        for &bits in TEST_RECORD_SIZES {
+            let name = format!("MaxMind-DB-test-ipv4-{bits}.mmdb");
+            let original = open_test_reader(&name);
+            let reader = shared_node_reader(&original, 21, original.node_count);
+
+            // No network has data, so the first call must return the error.
+            let mut networks = reader.networks(Default::default()).unwrap();
+            assert_too_many_visits(&networks.next().unwrap().unwrap_err());
+            assert!(networks.next().is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_network_iteration_limits_shared_ipv4_aliases() {
+        for &bits in TEST_RECORD_SIZES {
+            let name = format!("MaxMind-DB-test-mixed-{bits}.mmdb");
+            let original = open_test_reader(&name);
+            let empty = original.node_count;
+            // 20 shared nodes above the IPv4 root give 2^20 paths to it, so
+            // iteration skips all but one of them as aliases without returning
+            // a network.
+            let mut bytes = shared_node_reader(&original, 97, empty).buf;
+            for node in 0..76 {
+                write_record(&mut bytes, bits, node, 1, empty);
+            }
+            let reader = Reader::from_source(bytes).unwrap();
+            assert_eq!(reader.ipv4_start, 96, "{name}");
+
+            let mut networks = reader.networks(Default::default()).unwrap();
+            assert_too_many_visits(&networks.next().unwrap().unwrap_err());
+            assert!(networks.next().is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_network_iteration_accepts_exactly_the_visit_limit() {
+        for (node_count, limit) in VISIT_LIMITS {
+            // No network has data, so iteration within the limit is empty.
+            let reader = exact_visits_reader(node_count, limit);
+            assert!(reader
+                .networks(Default::default())
+                .unwrap()
+                .next()
+                .is_none());
+
+            let reader = exact_visits_reader(node_count, limit + 1);
+            let mut networks = reader.networks(Default::default()).unwrap();
+            assert_too_many_visits(&networks.next().unwrap().unwrap_err());
+            assert!(networks.next().is_none());
+        }
+    }
+
+    #[test]
+    fn test_network_iteration_limit_grows_with_node_count() {
+        let options = WithinOptions::default().include_networks_without_data();
+        let reader = many_visits_reader();
+        let networks = reader.networks(options).unwrap();
+        assert_eq!(networks.map(Result::unwrap).count(), 1 << 21);
+    }
+
+    // The errors match for these trees. They can differ for other trees that
+    // break both limits. See `SearchTreeWalk::visit()`.
+    #[test]
+    fn test_verify_agrees_with_aliased_iteration() {
+        for &bits in TEST_RECORD_SIZES {
+            let ipv4 = open_test_reader(&format!("MaxMind-DB-test-ipv4-{bits}.mmdb"));
+            let ipv6 = open_test_reader(&format!("MaxMind-DB-test-mixed-{bits}.mmdb"));
+            let ipv4_record = ipv4.node_count + DATA_SECTION_SEPARATOR_SIZE;
+            let invalid = ipv4_record + ipv4.data_section_len;
+            for (name, reader) in [
+                ("IPv4", shared_node_reader(&ipv4, 20, ipv4_record)),
+                ("IPv4 visits", shared_node_reader(&ipv4, 21, ipv4_record)),
+                ("IPv4 invalid", shared_node_reader(&ipv4, 10, invalid)),
+                ("IPv6 aliases", shared_alias_reader(&ipv6, bits, 5)),
+                ("IPv6 alias visits", shared_alias_reader(&ipv6, bits, 6)),
+                ("IPv6 alias depth", deep_alias_reader(&ipv6, bits)),
+                ("IPv6 both limits", both_limits_reader(&ipv6, bits)),
+            ] {
+                let options = WithinOptions::default().include_aliased_networks();
+                let expected = reader.networks(options).unwrap().find_map(Result::err);
+                assert_eq!(
+                    reader.verify().err().map(|err| err.to_string()),
+                    expected.map(|err| err.to_string()),
+                    "{name} {bits}"
+                );
+            }
+        }
     }
 
     #[test]
