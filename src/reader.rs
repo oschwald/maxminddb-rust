@@ -727,8 +727,9 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     /// Use this after downloading or generating a database. Opening a reader
     /// does not run this check. Verification walks the tree and keeps track
     /// of distinct record offsets and pointer targets. On large databases this
-    /// can take time and memory. The time grows with the file size. A crafted
-    /// file can take far longer than a normal file of the same size.
+    /// can take time and memory. The tree walk allocates 3 bytes for each node,
+    /// which is at most half the size of the tree, and up to 1 bit for each
+    /// byte of the data section.
     ///
     /// The reader checks the metadata, the search tree, the 16 zero bytes
     /// between the tree and the data section, and the records the tree
@@ -738,6 +739,13 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     ///
     /// # Limits and errors
     ///
+    /// - Branches of the tree can share nodes. A walk of all paths, including
+    ///   those through IPv4 aliases, must not visit more than 128 nodes for
+    ///   each node in the tree, or 1,048,576 nodes if that is larger. A larger
+    ///   number returns [`MaxMindDbError::ResourceLimit`]. A valid database
+    ///   that shares nodes to an extreme degree can exceed this limit.
+    /// - If the memory for the tree walk is not available, verification returns
+    ///   [`MaxMindDbError::ResourceLimit`].
     /// - Verification allows 128 levels of nesting. Each map, array, and
     ///   pointer counts as one level, even when the target was checked
     ///   earlier. Deeper values return [`MaxMindDbError::InvalidDatabase`].
@@ -798,35 +806,9 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     }
 
     fn verify_database(&self, data_section_end: usize) -> Result<(), MaxMindDbError> {
-        let offsets = self.verify_search_tree()?;
+        let offsets = SearchTreeWalk::run(self)?.offsets;
         self.verify_data_section_separator()?;
         self.verify_data_section(offsets, data_section_end)
-    }
-
-    fn verify_search_tree(&self) -> Result<RecordOffsets, MaxMindDbError> {
-        let mut offsets = RecordOffsets::for_reader(self);
-        let opts = WithinOptions::default().include_networks_without_data();
-
-        // Maximum number of networks we can expect in a valid database.
-        // A database with N nodes can have at most 2N data entries (each leaf node
-        // can have data). We add some margin for safety.
-        let max_iterations = self.node_count.saturating_mul(3);
-        let mut iteration_count = 0usize;
-
-        for result in self.networks(opts)? {
-            let lookup = result?;
-            if let Some(offset) = lookup.offset() {
-                offsets.insert(offset);
-            }
-
-            iteration_count += 1;
-            if iteration_count > max_iterations {
-                return Err(MaxMindDbError::invalid_database(format!(
-                    "search tree appears to have a cycle or invalid structure (exceeded {max_iterations} iterations)"
-                )));
-            }
-        }
-        Ok(offsets)
     }
 
     fn verify_data_section_separator(&self) -> Result<(), MaxMindDbError> {
@@ -897,6 +879,97 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     }
 }
 
+/// Checks the search tree and collects the offsets of its records.
+///
+/// Branches can share nodes, so a node can have many paths to it. The walk
+/// includes IPv4 aliases and counts one visit for each path, but it reads the
+/// nodes below a known node again only if their number of visits is at least
+/// `u16::MAX`. Each such subtree uses at least 65,535 visits of the limit, so
+/// there are few of them.
+struct SearchTreeWalk<'a, S: AsRef<[u8]>> {
+    reader: &'a Reader<S>,
+    offsets: RecordOffsets,
+    /// The number of visits below and including each node. This is 0 for an
+    /// unknown node and `u16::MAX` if the number is `u16::MAX` or more.
+    visits: Vec<u16>,
+    /// The number of levels below and including each known node.
+    heights: Vec<u8>,
+    remaining_visits: u64,
+    bit_count: usize,
+    #[cfg(test)]
+    nodes_read: usize,
+}
+
+impl<'a, S: AsRef<[u8]>> SearchTreeWalk<'a, S> {
+    fn run(reader: &'a Reader<S>) -> Result<Self, MaxMindDbError> {
+        // The reader checked that the file holds all nodes. A node has at
+        // least 6 bytes, so these take at most half the size of the tree.
+        let mut walk = Self {
+            reader,
+            offsets: RecordOffsets::for_reader(reader)?,
+            visits: try_zeroed(reader.node_count)?,
+            heights: try_zeroed(reader.node_count)?,
+            remaining_visits: max_node_visits(reader.node_count),
+            bit_count: if reader.metadata.ip_version == 6 {
+                128
+            } else {
+                32
+            },
+            #[cfg(test)]
+            nodes_read: 0,
+        };
+        walk.visit(0, 0)?;
+        Ok(walk)
+    }
+
+    /// Visits a node and returns the number of levels in its subtree. The
+    /// address length limits the recursion.
+    fn visit(&mut self, node: usize, depth: usize) -> Result<u8, MaxMindDbError> {
+        let known_height = self.heights[node];
+        if depth >= self.bit_count || depth + usize::from(known_height) > self.bit_count {
+            // For a known node, this error wins even if a full walk would reach
+            // the limit on visits first. A tree that is too deep is always
+            // corrupt.
+            return Err(search_tree_too_deep_error());
+        }
+        let known_visits = self.visits[node];
+        if known_visits != 0 && known_visits != u16::MAX {
+            self.count_visits(known_visits.into())?;
+            return Ok(known_height);
+        }
+
+        let remaining_before = self.remaining_visits;
+        self.count_visits(1)?;
+        #[cfg(test)]
+        {
+            self.nodes_read += 1;
+        }
+        let mut child_height = 0;
+        for side in 0..2 {
+            let child = self.reader.read_node(node, side);
+            if child < self.reader.node_count {
+                child_height = child_height.max(self.visit(child, depth + 1)?);
+            } else if child > self.reader.node_count {
+                self.offsets
+                    .insert(self.reader.resolve_data_pointer(child)?);
+            }
+        }
+
+        let visits = remaining_before - self.remaining_visits;
+        self.visits[node] = u16::try_from(visits).unwrap_or(u16::MAX);
+        self.heights[node] = child_height + 1;
+        Ok(child_height + 1)
+    }
+
+    fn count_visits(&mut self, visits: u64) -> Result<(), MaxMindDbError> {
+        self.remaining_visits = self
+            .remaining_visits
+            .checked_sub(visits)
+            .ok_or_else(too_many_visits_error)?;
+        Ok(())
+    }
+}
+
 /// The distinct record offsets that the search tree references.
 ///
 /// This holds one bit for each byte of the data section that a tree record can
@@ -907,17 +980,17 @@ struct RecordOffsets {
 }
 
 impl RecordOffsets {
-    fn for_reader<S: AsRef<[u8]>>(reader: &Reader<S>) -> Self {
+    fn for_reader<S: AsRef<[u8]>>(reader: &Reader<S>) -> Result<Self, MaxMindDbError> {
         let first_record = (reader.node_count + DATA_SECTION_SEPARATOR_SIZE) as u64;
         let addressable = (1_u64 << reader.record_size).saturating_sub(first_record);
         let addressable = usize::try_from(addressable).unwrap_or(usize::MAX);
         Self::new(reader.data_section_len.min(addressable))
     }
 
-    fn new(max_offsets: usize) -> Self {
-        Self {
-            words: vec![0; max_offsets.div_ceil(64)],
-        }
+    fn new(max_offsets: usize) -> Result<Self, MaxMindDbError> {
+        Ok(Self {
+            words: try_zeroed(max_offsets.div_ceil(64))?,
+        })
     }
 
     /// Adds an offset, which must be less than the maximum number of offsets.
@@ -947,6 +1020,31 @@ impl RecordOffsets {
             })
         })
     }
+}
+
+/// Returns a vector of zeros, or an error if the memory is not available. The
+/// sizes depend on the file, so a large file must not end the process.
+fn try_zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>, MaxMindDbError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|error| MaxMindDbError::ResourceLimit {
+            message: format!("cannot allocate memory to verify the search tree: {error}"),
+            offset: None,
+            path: None,
+        })?;
+    values.resize(len, T::default());
+    Ok(values)
+}
+
+/// Returns how many internal nodes a walk of all paths can visit.
+///
+/// A tree without shared nodes needs `node_count` visits. Valid databases can
+/// need more: IPv6 aliases share the IPv4 subtree, and some writers store
+/// identical subtrees once. The largest need measured in such databases was
+/// 19 times the node count. The minimum allows small databases to share more.
+fn max_node_visits(node_count: usize) -> u64 {
+    (node_count as u64).saturating_mul(128).max(1 << 20)
 }
 
 fn validate_record_size(record_size: u16) -> Result<(), MaxMindDbError> {
@@ -1140,6 +1238,17 @@ pub(crate) fn search_tree_too_deep_error() -> MaxMindDbError {
     )
 }
 
+/// Error for a walk that visits too many nodes because many branches lead to
+/// the same nodes. A valid tree can also share nodes.
+#[cold]
+fn too_many_visits_error() -> MaxMindDbError {
+    MaxMindDbError::ResourceLimit {
+        message: "visited too many search tree nodes".to_owned(),
+        offset: None,
+        path: None,
+    }
+}
+
 fn find_metadata_start(buf: &[u8]) -> Result<usize, MaxMindDbError> {
     memchr::memmem::rfind(buf, METADATA_START_MARKER)
         .map(|x| x + METADATA_START_MARKER.len())
@@ -1165,9 +1274,10 @@ fn source_shrank_error() -> MaxMindDbError {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_address_in_tree_v6, validate_metadata_for_reader, IndexEntry, Reader, RecordOffsets,
-        RecordSize24, RecordSize28, RecordSize32, SearchTreeRecord, DATA_SECTION_SEPARATOR_SIZE,
-        LOOKUP_INDEX_BITS_V4, LOOKUP_INDEX_BITS_V6,
+        find_address_in_tree_v6, max_node_visits, try_zeroed, validate_metadata_for_reader,
+        IndexEntry, Reader, RecordOffsets, RecordSize24, RecordSize28, RecordSize32,
+        SearchTreeRecord, SearchTreeWalk, DATA_SECTION_SEPARATOR_SIZE, LOOKUP_INDEX_BITS_V4,
+        LOOKUP_INDEX_BITS_V6,
     };
     use crate::{MaxMindDbError, PathElement, WithinOptions};
     use ipnetwork::IpNetwork;
@@ -2228,28 +2338,152 @@ mod tests {
     }
 
     #[test]
+    fn test_verify_reads_each_node_once() {
+        for &bits in TEST_RECORD_SIZES {
+            let name = format!("MaxMind-DB-test-ipv4-{bits}.mmdb");
+            let original = open_test_reader(&name);
+            let record = original.node_count + DATA_SECTION_SEPARATOR_SIZE;
+            // 15 levels need 2^15 - 1 visits, so every number fits in a u16.
+            let reader = shared_node_reader(&original, 15, record);
+            let walk = SearchTreeWalk::run(&reader).unwrap();
+            assert_eq!(walk.nodes_read, 15, "{name}");
+            let visits = max_node_visits(reader.node_count) - walk.remaining_visits;
+            assert_eq!(visits, (1 << 15) - 1, "{name}");
+            assert_eq!(walk.offsets.iter().collect::<Vec<_>>(), [0], "{name}");
+
+            // 19 levels need 2^19 - 1 visits. The numbers for the first 4
+            // nodes are at least `u16::MAX`, so the walk reads them for each
+            // path: 1 + 2 + 4 + 8 times. It reads the other 15 nodes once.
+            let reader = shared_node_reader(&original, 19, record);
+            let walk = SearchTreeWalk::run(&reader).unwrap();
+            assert_eq!(walk.nodes_read, 15 + 15, "{name}");
+            let visits = max_node_visits(reader.node_count) - walk.remaining_visits;
+            assert_eq!(visits, (1 << 19) - 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_verify_accepts_shared_subtrees() {
+        for &bits in TEST_RECORD_SIZES {
+            let name = format!("MaxMind-DB-test-ipv4-{bits}.mmdb");
+            let original = open_test_reader(&name);
+            let record = original.node_count + DATA_SECTION_SEPARATOR_SIZE;
+            // A writer that stores identical subtrees once can write every
+            // /16 with the same record as 16 nodes.
+            let reader = shared_node_reader(&original, 16, record);
+            reader.verify().unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_verify_limits_shared_nodes() {
+        for &bits in TEST_RECORD_SIZES {
+            let ipv4 = open_test_reader(&format!("MaxMind-DB-test-ipv4-{bits}.mmdb"));
+            let ipv6 = open_test_reader(&format!("MaxMind-DB-test-mixed-{bits}.mmdb"));
+            let ipv4_record = ipv4.node_count + DATA_SECTION_SEPARATOR_SIZE;
+            for (name, reader) in [
+                ("data", shared_node_reader(&ipv4, 21, ipv4_record)),
+                ("no data", shared_node_reader(&ipv4, 21, ipv4.node_count)),
+                ("aliases", shared_alias_reader(&ipv6, bits, 6)),
+                ("aliases and depth", both_limits_reader(&ipv6, bits)),
+            ] {
+                let err = reader.verify().expect_err(name);
+                assert_too_many_visits(&err);
+            }
+            // 20 levels need 2^20 - 1 visits, which is within the limit.
+            for reader in [
+                shared_node_reader(&ipv4, 20, ipv4_record),
+                shared_alias_reader(&ipv6, bits, 5),
+            ] {
+                reader.verify().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_verify_accepts_exactly_the_visit_limit() {
+        for (node_count, limit) in VISIT_LIMITS {
+            exact_visits_reader(node_count, limit).verify().unwrap();
+            let err = exact_visits_reader(node_count, limit + 1)
+                .verify()
+                .unwrap_err();
+            assert_too_many_visits(&err);
+        }
+    }
+
+    #[test]
+    fn test_verify_limit_grows_with_node_count() {
+        let reader = many_visits_reader();
+        let walk = SearchTreeWalk::run(&reader).unwrap();
+        let visits = max_node_visits(reader.node_count) - walk.remaining_visits;
+        assert!(visits > 1 << 20, "{visits}");
+    }
+
+    #[test]
+    fn test_verify_checks_depth_under_ipv4_aliases() {
+        for &bits in TEST_RECORD_SIZES {
+            let name = format!("MaxMind-DB-test-mixed-{bits}.mmdb");
+            let reader = deep_alias_reader(&open_test_reader(&name), bits);
+            let err = reader.verify().unwrap_err();
+            assert!(err.to_string().contains("address bit length"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_max_node_visits_does_not_depend_on_pointer_width() {
+        // A 32-bit usize cannot hold this number.
+        assert_eq!(max_node_visits(33_554_527), 4_294_979_456);
+    }
+
+    #[test]
+    fn test_verify_reports_failed_allocation() {
+        let err = try_zeroed::<u16>(usize::MAX).unwrap_err();
+        assert!(matches!(err, MaxMindDbError::ResourceLimit { .. }), "{err}");
+        assert!(err.to_string().contains("cannot allocate memory"), "{err}");
+        assert_eq!(try_zeroed::<u8>(3).unwrap(), [0; 3]);
+    }
+
+    #[test]
+    fn test_verify_rejects_record_offsets_outside_data_section() {
+        for &bits in TEST_RECORD_SIZES {
+            let name = format!("MaxMind-DB-test-ipv4-{bits}.mmdb");
+            let original = open_test_reader(&name);
+            let end = original.node_count + DATA_SECTION_SEPARATOR_SIZE + original.data_section_len;
+            let largest = ((1_u64 << bits) - 1) as usize;
+            for record in [original.node_count + 1, end, end + 64, largest] {
+                let reader = shared_node_reader(&original, 1, record);
+                let err = reader.verify().unwrap_err();
+                assert!(err.to_string().contains("invalid location"), "{err}");
+            }
+        }
+    }
+
+    #[test]
     fn test_record_offsets_cover_only_addressable_data() {
         let mut reader = open_test_reader("MaxMind-DB-test-ipv4-24.mmdb");
         let used = reader.data_section_len.div_ceil(64);
-        assert_eq!(RecordOffsets::for_reader(&reader).words.len(), used);
+        assert_eq!(
+            RecordOffsets::for_reader(&reader).unwrap().words.len(),
+            used
+        );
 
         reader.data_section_len = 1 << 28;
         let first_record = reader.node_count + DATA_SECTION_SEPARATOR_SIZE;
         let addressable = (1_usize << 24) - first_record;
-        let mut offsets = RecordOffsets::for_reader(&reader);
+        let mut offsets = RecordOffsets::for_reader(&reader).unwrap();
         assert_eq!(offsets.words.len(), addressable.div_ceil(64));
         offsets.insert(addressable - 1);
     }
 
     #[test]
     fn test_record_offsets_are_distinct_and_sorted() {
-        let mut offsets = RecordOffsets::new(130);
+        let mut offsets = RecordOffsets::new(130).unwrap();
         for offset in [129, 64, 0, 63, 64, 128] {
             offsets.insert(offset);
         }
         assert_eq!(offsets.len(), 5);
         assert_eq!(offsets.iter().collect::<Vec<_>>(), [0, 63, 64, 128, 129]);
-        assert_eq!(RecordOffsets::new(0).iter().count(), 0);
+        assert_eq!(RecordOffsets::new(0).unwrap().iter().count(), 0);
     }
 
     fn open_test_reader(name: &str) -> Reader<Vec<u8>> {
@@ -2267,6 +2501,135 @@ mod tests {
             }
         }
         Some(node)
+    }
+
+    /// Copies a database and links its first `depth` nodes into a chain. Both
+    /// records of each node point to the next node, and both records of the
+    /// last node hold `leaf`. Depth `n` is reached by `2^n` paths.
+    fn shared_node_reader(
+        original: &Reader<Vec<u8>>,
+        depth: usize,
+        leaf: usize,
+    ) -> Reader<Vec<u8>> {
+        let mut bytes = original.buf.clone();
+        for node in 0..depth {
+            let value = if node + 1 == depth { leaf } else { node + 1 };
+            for side in 0..2 {
+                write_record(&mut bytes, original.record_size as usize, node, side, value);
+            }
+        }
+        Reader::from_source(bytes).unwrap()
+    }
+
+    /// Copies an IPv4 database with 24-bit records and replaces its search
+    /// tree with `node_count` zeroed nodes.
+    fn resize_tree(original: &Reader<Vec<u8>>, node_count: usize) -> Reader<Vec<u8>> {
+        let mut bytes = vec![0; node_count * original.node_byte_size];
+        bytes.extend_from_slice(&original.buf[original.node_count * original.node_byte_size..]);
+
+        // Replace the one-byte count with a four-byte count.
+        let key = b"node_count";
+        let value = memchr::memmem::rfind(&bytes, key).unwrap() + key.len();
+        assert_eq!(bytes[value], 0xc1);
+        let count = u32::try_from(node_count).unwrap().to_be_bytes();
+        bytes.splice(value..value + 2, [&[0xc4][..], &count].concat());
+        Reader::from_source(bytes).unwrap()
+    }
+
+    /// Node counts just below and above the count where the limit starts to
+    /// grow, with the number of visits that each allows.
+    const VISIT_LIMITS: [(usize, usize); 2] = [(8_191, 1 << 20), (8_193, 128 * 8_193)];
+
+    /// Returns an IPv4 database without records for which a walk of all paths
+    /// needs exactly `visits` visits.
+    fn exact_visits_reader(node_count: usize, visits: usize) -> Reader<Vec<u8>> {
+        let original = open_test_reader("MaxMind-DB-test-ipv4-24.mmdb");
+        let mut bytes = resize_tree(&original, node_count).buf;
+        let mut node = 0;
+        let mut rest = visits;
+        while rest > 0 {
+            // A node adds one visit. An odd number leaves an even rest, which
+            // both records can share.
+            let shared = rest % 2 == 1;
+            rest = if shared { rest / 2 } else { rest - 1 };
+            let child = if rest == 0 { node_count } else { node + 1 };
+            write_record(&mut bytes, 24, node, 0, child);
+            let right = if shared { child } else { node_count };
+            write_record(&mut bytes, 24, node, 1, right);
+            node += 1;
+        }
+        Reader::from_source(bytes).unwrap()
+    }
+
+    /// Returns a database with 64 paths through 6 shared nodes to a full
+    /// subtree of 15 levels. A walk needs more visits than the minimum limit,
+    /// but fewer than 128 for each node.
+    fn many_visits_reader() -> Reader<Vec<u8>> {
+        let shared = 6;
+        let node_count = shared + (1 << 15) - 1;
+        let original = resize_tree(
+            &open_test_reader("MaxMind-DB-test-ipv4-24.mmdb"),
+            node_count,
+        );
+        let mut bytes = shared_node_reader(&original, shared, shared).buf;
+        for node in shared..node_count {
+            for side in 0..2 {
+                let child = shared + 2 * (node - shared) + 1 + side;
+                write_record(&mut bytes, 24, node, side, child.min(node_count));
+            }
+        }
+        Reader::from_source(bytes).unwrap()
+    }
+
+    /// Copies an IPv6 database and adds 14 shared nodes above the IPv4 root,
+    /// which give 2^14 paths to it. The IPv4 subtree has `2^levels` networks.
+    fn shared_alias_reader(
+        original: &Reader<Vec<u8>>,
+        bits: usize,
+        levels: usize,
+    ) -> Reader<Vec<u8>> {
+        let record = original.node_count + DATA_SECTION_SEPARATOR_SIZE;
+        let mut bytes = shared_node_reader(original, 96 + levels, record).buf;
+        for node in 0..82 {
+            write_record(&mut bytes, bits, node, 1, original.node_count);
+        }
+        Reader::from_source(bytes).unwrap()
+    }
+
+    /// Copies an IPv6 database and gives it an IPv4 subtree with 32 levels. An
+    /// alias at depth 97 leaves only 31 address bits for it.
+    fn deep_alias_reader(original: &Reader<Vec<u8>>, bits: usize) -> Reader<Vec<u8>> {
+        let empty = original.node_count;
+        let record = empty + DATA_SECTION_SEPARATOR_SIZE;
+        let mut bytes = shared_node_reader(original, 128, record).buf;
+        for node in 0..128 {
+            write_record(&mut bytes, bits, node, 1, empty);
+        }
+        write_record(&mut bytes, bits, 95, 1, 128);
+        write_record(&mut bytes, bits, 128, 0, 96);
+        write_record(&mut bytes, bits, 128, 1, empty);
+        Reader::from_source(bytes).unwrap()
+    }
+
+    /// Copies an IPv6 database and makes it exceed both limits with aliases.
+    /// Iteration reaches the limit on visits first, because the aliases that
+    /// are too deep are below the right branch of the root.
+    fn both_limits_reader(original: &Reader<Vec<u8>>, bits: usize) -> Reader<Vec<u8>> {
+        let empty = original.node_count;
+        let record = empty + DATA_SECTION_SEPARATOR_SIZE;
+        let mut bytes = shared_node_reader(original, 128, record).buf;
+        for node in (0..82).chain(102..128) {
+            write_record(&mut bytes, bits, node, 1, empty);
+        }
+        write_record(&mut bytes, bits, 0, 1, 128);
+        write_record(&mut bytes, bits, 128, 0, 1);
+        write_record(&mut bytes, bits, 128, 1, empty);
+        Reader::from_source(bytes).unwrap()
+    }
+
+    fn assert_too_many_visits(err: &MaxMindDbError) {
+        assert!(matches!(err, MaxMindDbError::ResourceLimit { .. }), "{err}");
+        assert!(err.to_string().contains("visited too many"), "{err}");
     }
 
     fn write_record(bytes: &mut [u8], record_size: usize, node: usize, side: usize, value: usize) {

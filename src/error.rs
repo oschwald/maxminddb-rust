@@ -50,7 +50,7 @@ pub enum MaxMindDbError {
     },
 
     /// The decoder expanded too many values or bytes, or verification
-    /// exceeded its work limit.
+    /// exceeded one of its limits or could not allocate memory.
     ///
     /// A valid database can exceed these limits. See
     /// [`crate::LookupResult::decode()`] and [`crate::Reader::verify()`].

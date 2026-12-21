@@ -2,7 +2,20 @@
 
 ## Unreleased
 
-- `verify()` is faster on databases with many networks.
+- `verify()` now stores the number of visits and the height of each search
+  tree node, so it rarely reads a shared subtree again. It took 15 to 54% less
+  time on the measured databases. The tree walk allocates 3 bytes of memory
+  for each node.
+- `verify()` now returns `ResourceLimit` if a walk of all paths in the search
+  tree needs too many node visits. The limit is 128 times the node count, or
+  1,048,576 visits if that is larger. A small corrupt database whose branches
+  share nodes could previously keep it running without end.
+- `verify()` no longer rejects valid databases that store identical search
+  subtrees once. Previously, it returned `InvalidDatabase` if the tree held
+  more than three times as many networks as nodes.
+- `verify()` now rejects trees that fail only when you iterate them with
+  `include_aliased_networks()`. It counts the nodes under each IPv4 alias
+  and checks their depth.
 
 ## 0.34.0 - 2026-12-13
 
