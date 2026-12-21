@@ -1,5 +1,9 @@
 # Change Log
 
+## Unreleased
+
+- `verify()` is faster on databases with many networks.
+
 ## 0.34.0 - 2026-12-13
 
 If you write custom databases or implement Serde visitors, see the

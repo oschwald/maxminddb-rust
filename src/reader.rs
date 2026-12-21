@@ -1,6 +1,5 @@
 //! MaxMind DB reader implementation.
 
-use std::collections::HashSet;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
@@ -728,7 +727,8 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     /// Use this after downloading or generating a database. Opening a reader
     /// does not run this check. Verification walks the tree and keeps track
     /// of distinct record offsets and pointer targets. On large databases this
-    /// can take time and memory.
+    /// can take time and memory. The time grows with the file size. A crafted
+    /// file can take far longer than a normal file of the same size.
     ///
     /// The reader checks the metadata, the search tree, the 16 zero bytes
     /// between the tree and the data section, and the records the tree
@@ -803,8 +803,8 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         self.verify_data_section(offsets, data_section_end)
     }
 
-    fn verify_search_tree(&self) -> Result<HashSet<usize>, MaxMindDbError> {
-        let mut offsets = HashSet::new();
+    fn verify_search_tree(&self) -> Result<RecordOffsets, MaxMindDbError> {
+        let mut offsets = RecordOffsets::for_reader(self);
         let opts = WithinOptions::default().include_networks_without_data();
 
         // Maximum number of networks we can expect in a valid database.
@@ -855,20 +855,18 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
 
     fn verify_data_section(
         &self,
-        offsets: HashSet<usize>,
+        offsets: RecordOffsets,
         data_section_end: usize,
     ) -> Result<(), MaxMindDbError> {
         let data_section = &self.buf.as_ref()[self.pointer_base..data_section_end];
         let mut verification_state = decoder::VerificationState::new(data_section.len());
 
-        // Visit roots in offset order so that, when a database has more than
-        // one problem, every call reports the same one.
-        let mut offsets: Vec<usize> = offsets.into_iter().collect();
-        offsets.sort_unstable();
         verification_state.reserve_roots(offsets.len());
 
-        // Verify each offset from the search tree points to valid, decodable data
-        for offset in offsets {
+        // Verify each offset from the search tree points to valid, decodable data.
+        // The offsets are in order so that, when a database has more than one
+        // problem, every call reports the same one.
+        for offset in offsets.iter() {
             if offset >= data_section.len() {
                 return Err(MaxMindDbError::invalid_database_at(
                     format!(
@@ -896,6 +894,58 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     pub fn without_lookup_index(mut self) -> Self {
         self.lookup_index = LookupIndex::direct(self.ipv4_start);
         self
+    }
+}
+
+/// The distinct record offsets that the search tree references.
+///
+/// This holds one bit for each byte of the data section that a tree record can
+/// address. A tree can reach the same record hundreds of millions of times,
+/// so adding a known offset must be fast.
+struct RecordOffsets {
+    words: Vec<u64>,
+}
+
+impl RecordOffsets {
+    fn for_reader<S: AsRef<[u8]>>(reader: &Reader<S>) -> Self {
+        let first_record = (reader.node_count + DATA_SECTION_SEPARATOR_SIZE) as u64;
+        let addressable = (1_u64 << reader.record_size).saturating_sub(first_record);
+        let addressable = usize::try_from(addressable).unwrap_or(usize::MAX);
+        Self::new(reader.data_section_len.min(addressable))
+    }
+
+    fn new(max_offsets: usize) -> Self {
+        Self {
+            words: vec![0; max_offsets.div_ceil(64)],
+        }
+    }
+
+    /// Adds an offset, which must be less than the maximum number of offsets.
+    #[inline]
+    fn insert(&mut self, offset: usize) {
+        self.words[offset / 64] |= 1 << (offset % 64);
+    }
+
+    fn len(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
+    /// Returns the offsets in ascending order.
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(index, &word)| {
+            let mut rest = word;
+            std::iter::from_fn(move || {
+                if rest == 0 {
+                    return None;
+                }
+                let bit = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                Some(index * 64 + bit)
+            })
+        })
     }
 }
 
@@ -1115,8 +1165,9 @@ fn source_shrank_error() -> MaxMindDbError {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_address_in_tree_v6, validate_metadata_for_reader, IndexEntry, Reader, RecordSize24,
-        RecordSize28, RecordSize32, SearchTreeRecord, LOOKUP_INDEX_BITS_V4, LOOKUP_INDEX_BITS_V6,
+        find_address_in_tree_v6, validate_metadata_for_reader, IndexEntry, Reader, RecordOffsets,
+        RecordSize24, RecordSize28, RecordSize32, SearchTreeRecord, DATA_SECTION_SEPARATOR_SIZE,
+        LOOKUP_INDEX_BITS_V4, LOOKUP_INDEX_BITS_V6,
     };
     use crate::{MaxMindDbError, PathElement, WithinOptions};
     use ipnetwork::IpNetwork;
@@ -2174,6 +2225,31 @@ mod tests {
 
         let result = reader.lookup("1.1.1.1".parse().unwrap()).unwrap();
         assert_eq!(result.network().unwrap().to_string(), "1.0.0.0/8");
+    }
+
+    #[test]
+    fn test_record_offsets_cover_only_addressable_data() {
+        let mut reader = open_test_reader("MaxMind-DB-test-ipv4-24.mmdb");
+        let used = reader.data_section_len.div_ceil(64);
+        assert_eq!(RecordOffsets::for_reader(&reader).words.len(), used);
+
+        reader.data_section_len = 1 << 28;
+        let first_record = reader.node_count + DATA_SECTION_SEPARATOR_SIZE;
+        let addressable = (1_usize << 24) - first_record;
+        let mut offsets = RecordOffsets::for_reader(&reader);
+        assert_eq!(offsets.words.len(), addressable.div_ceil(64));
+        offsets.insert(addressable - 1);
+    }
+
+    #[test]
+    fn test_record_offsets_are_distinct_and_sorted() {
+        let mut offsets = RecordOffsets::new(130);
+        for offset in [129, 64, 0, 63, 64, 128] {
+            offsets.insert(offset);
+        }
+        assert_eq!(offsets.len(), 5);
+        assert_eq!(offsets.iter().collect::<Vec<_>>(), [0, 63, 64, 128, 129]);
+        assert_eq!(RecordOffsets::new(0).iter().count(), 0);
     }
 
     fn open_test_reader(name: &str) -> Reader<Vec<u8>> {
