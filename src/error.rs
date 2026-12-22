@@ -49,11 +49,13 @@ pub enum MaxMindDbError {
         path: Option<String>,
     },
 
-    /// The decoder expanded too many values or bytes, or verification
-    /// exceeded its work limit.
+    /// The decoder expanded too many values or bytes, verification exceeded
+    /// one of its limits or could not allocate memory, or network iteration
+    /// visited too many nodes.
     ///
     /// A valid database can exceed these limits. See
-    /// [`crate::LookupResult::decode()`] and [`crate::Reader::verify()`].
+    /// [`crate::LookupResult::decode()`], [`crate::Reader::verify()`], and
+    /// [`crate::Within`].
     /// If a Serde visitor rejects a value because of its own limit,
     /// the reader returns [`MaxMindDbError::Decoding`].
     #[error(

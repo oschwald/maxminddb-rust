@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use crate::decoder;
 use crate::error::MaxMindDbError;
-use crate::reader::{search_tree_too_deep_error, Reader};
+use crate::reader::{search_tree_too_deep_error, too_many_visits_error, Reader};
 use crate::result::{LookupResult, LookupSource, NetworkKind};
 
 /// Selects which networks [`Reader::within()`] and [`Reader::networks()`]
@@ -86,6 +86,18 @@ pub(crate) struct WithinNode {
 /// leaf, it yields one [`MaxMindDbError::InvalidDatabase`] error and ends.
 /// This can happen when the branch contains a cycle.
 ///
+/// Branches can share nodes, so a small database can hold more networks than
+/// an iterator can visit. The iterator yields one
+/// [`MaxMindDbError::ResourceLimit`] error and ends if it visits more than
+/// 128 times the node count, or more than 1,048,576 nodes if that is larger.
+/// This usually means that the database is corrupt, but a valid database in
+/// which very many branches share nodes can also reach the limit.
+/// The node count comes from the metadata, so it includes nodes that no
+/// network uses.
+///
+/// The limit does not bound the time for one call to `next()`. A crafted file
+/// of tens of megabytes can block for a long time before the next result.
+///
 /// # Example
 ///
 /// ```
@@ -106,6 +118,8 @@ pub struct Within<'de, S: AsRef<[u8]>> {
     pub(crate) has_ipv4_subtree: bool,
     pub(crate) stack: Vec<WithinNode>,
     pub(crate) options: WithinOptions,
+    /// Internal nodes the iterator can still visit before it reports an error.
+    pub(crate) remaining_visits: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +237,13 @@ impl<'de, S: AsRef<[u8]>> Iterator for Within<'de, S> {
                         self.stack.clear();
                         return Some(Err(search_tree_too_deep_error()));
                     }
+                    // Each visit adds two stack entries, so this also limits
+                    // the leaves and the aliases skipped above.
+                    if self.remaining_visits == 0 {
+                        self.stack.clear();
+                        return Some(Err(too_many_visits_error()));
+                    }
+                    self.remaining_visits -= 1;
                     // In order traversal of our children
                     // right/1-bit
                     let mut right_ip_int = current.ip_int;
