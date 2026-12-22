@@ -22,6 +22,10 @@
 - `verify()` now rejects trees that fail only when you iterate them with
   `include_aliased_networks()`. It counts the nodes under each IPv4 alias
   and checks their depth.
+- With `unsafe-str-decode`, opening a database with invalid UTF-8 in a
+  metadata string that the reader decodes now returns `InvalidDatabase`.
+  Previously, this was undefined behavior. Data-section strings still skip
+  the check.
 
 ## 0.34.0 - 2026-12-13
 

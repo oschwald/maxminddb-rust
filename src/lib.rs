@@ -78,8 +78,8 @@
 //!   stay unchanged while the reader exists.
 //! - `unsafe-str-decode` skips UTF-8 checks when decoding strings into Rust
 //!   `str` or `String` values. Only enable it for trusted databases with
-//!   valid UTF-8. Invalid strings can cause undefined behavior, even when
-//!   opening a database to read its metadata.
+//!   valid UTF-8. Invalid strings can cause undefined behavior. The reader
+//!   always checks the metadata strings it decodes.
 //!
 //! For language bindings that validate strings during conversion, see
 //! [`deserialize_any_with_raw_strings()`].
