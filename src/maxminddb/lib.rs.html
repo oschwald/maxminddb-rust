@@ -78,8 +78,8 @@
 <a href=#78 id=78 data-nosnippet>78</a>//!   stay unchanged while the reader exists.
 <a href=#79 id=79 data-nosnippet>79</a>//! - `unsafe-str-decode` skips UTF-8 checks when decoding strings into Rust
 <a href=#80 id=80 data-nosnippet>80</a>//!   `str` or `String` values. Only enable it for trusted databases with
-<a href=#81 id=81 data-nosnippet>81</a>//!   valid UTF-8. Invalid strings can cause undefined behavior, even when
-<a href=#82 id=82 data-nosnippet>82</a>//!   opening a database to read its metadata.
+<a href=#81 id=81 data-nosnippet>81</a>//!   valid UTF-8. Invalid strings can cause undefined behavior. The reader
+<a href=#82 id=82 data-nosnippet>82</a>//!   always checks the metadata strings it decodes.
 <a href=#83 id=83 data-nosnippet>83</a>//!
 <a href=#84 id=84 data-nosnippet>84</a>//! For language bindings that validate strings during conversion, see
 <a href=#85 id=85 data-nosnippet>85</a>//! [`deserialize_any_with_raw_strings()`].

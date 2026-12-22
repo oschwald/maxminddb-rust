@@ -43,8 +43,8 @@ implements neither trait.</p>
 stay unchanged while the reader exists.</li>
 <li><code>unsafe-str-decode</code> skips UTF-8 checks when decoding strings into Rust
 <code>str</code> or <code>String</code> values. Only enable it for trusted databases with
-valid UTF-8. Invalid strings can cause undefined behavior, even when
-opening a database to read its metadata.</li>
+valid UTF-8. Invalid strings can cause undefined behavior. The reader
+always checks the metadata strings it decodes.</li>
 </ul>
 <p>For language bindings that validate strings during conversion, see
 <a href="fn.deserialize_any_with_raw_strings.html" title="fn maxminddb::deserialize_any_with_raw_strings"><code>deserialize_any_with_raw_strings()</code></a>.</p>

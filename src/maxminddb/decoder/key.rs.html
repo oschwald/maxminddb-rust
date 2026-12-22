@@ -74,7 +74,7 @@
 <a href=#74 id=74 data-nosnippet>74</a>        <span class="comment">// A string consumes the full key, including the identifier allowance.
 <a href=#75 id=75 data-nosnippet>75</a>        // Let the decoder report errors at the original payload or pointer.
 <a href=#76 id=76 data-nosnippet>76</a>        </span><span class="kw">if </span><span class="self">self</span>.bytes.len() &lt;= <span class="self">self</span>.remaining <span class="kw">as </span>usize &amp;&amp; !<span class="self">self</span>.decoder.at_depth_limit() {
-<a href=#77 id=77 data-nosnippet>77</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(key) = <span class="kw">super</span>::string_from_bytes(<span class="self">self</span>.bytes) {
+<a href=#77 id=77 data-nosnippet>77</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(key) = <span class="self">self</span>.decoder.string_from_bytes(<span class="self">self</span>.bytes) {
 <a href=#78 id=78 data-nosnippet>78</a>                <span class="self">self</span>.decoder.payload_remaining = <span class="self">self</span>.remaining - <span class="self">self</span>.bytes.len() <span class="kw">as </span>u32;
 <a href=#79 id=79 data-nosnippet>79</a>                <span class="kw">return </span>visitor.visit_borrowed_str(key);
 <a href=#80 id=80 data-nosnippet>80</a>            }
