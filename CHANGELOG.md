@@ -1,6 +1,6 @@
 # Change Log
 
-## Unreleased
+## 0.34.1 - 2026-12-22
 
 - `networks()` and `within()` now limit how many search tree nodes they visit.
   A small corrupt database whose branches share nodes could previously keep
