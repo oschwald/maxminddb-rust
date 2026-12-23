@@ -392,6 +392,7 @@ fn test_lookup_result_is_copy_for_any_source() {
     assert_clone_copy_debug::<LookupResult<'static, Vec<u8>>>();
     assert_clone_copy_debug::<LookupResult<'static, &'static [u8]>>();
     assert_clone_copy_debug::<LookupResult<'static, OnlyAsRef>>();
+    assert_clone_copy_debug::<maxminddb::WithinStep<'static, OnlyAsRef>>();
     #[cfg(feature = "mmap")]
     assert_clone_copy_debug::<LookupResult<'static, maxminddb::Mmap>>();
 }

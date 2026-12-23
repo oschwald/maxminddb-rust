@@ -12,6 +12,10 @@
   less for `geoip2::City`, 20% less for `geoip2::Country`, about 30%
   less for a struct with only the English city name, and 14% less for the
   country code with `decode_path()`.
+- Added `Within::next_with_budget()`. It works like `next()`, but returns
+  `WithinStep::Paused` after a given amount of work and keeps its position.
+  Callers such as language bindings can use it to check for interrupts during
+  a long iteration step.
 
 ## 0.34.1 - 2026-12-22
 
