@@ -97,6 +97,8 @@ pub(crate) struct WithinNode {
 ///
 /// The limit does not bound the time for one call to `next()`. A crafted file
 /// of tens of megabytes can block for a long time before the next result.
+/// Use [`next_with_budget()`](Self::next_with_budget) if the caller must check
+/// for interrupts or yield during that time.
 ///
 /// # Example
 ///
@@ -120,6 +122,38 @@ pub struct Within<'de, S: AsRef<[u8]>> {
     pub(crate) options: WithinOptions,
     /// Internal nodes the iterator can still visit before it reports an error.
     pub(crate) remaining_visits: u64,
+}
+
+/// The outcome of one call to [`Within::next_with_budget()`].
+#[must_use]
+pub enum WithinStep<'de, S: AsRef<[u8]>> {
+    /// The next network.
+    Item(LookupResult<'de, S>),
+    /// The budget ran out before the iterator found the next network. Call
+    /// again to continue from the same position.
+    Paused,
+    /// The iteration ended.
+    Done,
+}
+
+// Implemented by hand for the same reason as on `LookupResult`: deriving them
+// would add bounds on `S`.
+impl<S: AsRef<[u8]>> Clone for WithinStep<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: AsRef<[u8]>> Copy for WithinStep<'_, S> {}
+
+impl<S: AsRef<[u8]>> std::fmt::Debug for WithinStep<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Item(lookup) => f.debug_tuple("Item").field(lookup).finish(),
+            Self::Paused => f.write_str("Paused"),
+            Self::Done => f.write_str("Done"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +205,83 @@ impl<'de, S: AsRef<[u8]>> Iterator for Within<'de, S> {
     type Item = Result<LookupResult<'de, S>, MaxMindDbError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.advance(|| false)
+    }
+}
+
+impl<'de, S: AsRef<[u8]>> Within<'de, S> {
+    /// Like [`next()`](Iterator::next), but pauses when it has used `budget`.
+    ///
+    /// This method is for callers that must check for interrupts or yield
+    /// while the iterator looks for the next network, such as a binding for
+    /// another language. Other callers can use the iterator as usual.
+    ///
+    /// It returns [`WithinStep::Paused`] if the budget ran out before the next
+    /// result. The iterator keeps its position. To continue, call this method
+    /// or `next()` again.
+    ///
+    /// As with `next()`, some errors do not end the iteration, for example an
+    /// invalid record. You can call this method again after an error. It
+    /// returns [`WithinStep::Done`] if the error ended the iteration.
+    ///
+    /// The budget measures work, not time. One unit is about one search tree
+    /// node, and the exact count can change between releases. Each call makes
+    /// progress, and a budget of 0 counts as 1. The limit on all visits of the
+    /// iterator still applies.
+    ///
+    /// Each call gets a new budget, and iteration over a normal database might
+    /// never pause. A check on a pause supplements the checks between results.
+    /// It does not replace them.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use maxminddb::{Reader, WithinStep};
+    ///
+    /// # fn check_interrupts() -> Result<(), Box<dyn std::error::Error>> { Ok(()) }
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let mut networks = reader.networks(Default::default())?;
+    /// let mut count = 0_u64;
+    /// loop {
+    ///     match networks.next_with_budget(1_000_000)? {
+    ///         WithinStep::Item(lookup) => {
+    ///             println!("{}", lookup.network()?);
+    ///             count += 1;
+    ///             if count % 1_000 == 0 {
+    ///                 check_interrupts()?;
+    ///             }
+    ///         }
+    ///         WithinStep::Paused => check_interrupts()?,
+    ///         WithinStep::Done => break,
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn next_with_budget(
+        &mut self,
+        mut budget: u64,
+    ) -> Result<WithinStep<'de, S>, MaxMindDbError> {
+        let mut paused = false;
+        let item = self.advance(|| {
+            budget = budget.saturating_sub(1);
+            paused = budget == 0;
+            paused
+        });
+        match item {
+            Some(result) => result.map(WithinStep::Item),
+            None if paused => Ok(WithinStep::Paused),
+            None => Ok(WithinStep::Done),
+        }
+    }
+
+    /// Walks the tree to the next item. It calls `pause_after_visit` after each
+    /// internal node and returns `None` early if that returns `true`.
+    fn advance(
+        &mut self,
+        mut pause_after_visit: impl FnMut() -> bool,
+    ) -> Option<Result<LookupResult<'de, S>, MaxMindDbError>> {
         while let Some(current) = self.stack.pop() {
             let bit_count = current.ip_int.bit_count();
 
@@ -255,14 +366,18 @@ impl<'de, S: AsRef<[u8]>> Iterator for Within<'de, S> {
                     self.push_child(current.node, 1, right_ip_int, current.prefix_len + 1);
                     // left/0-bit
                     self.push_child(current.node, 0, current.ip_int, current.prefix_len + 1);
+
+                    // The stack holds the whole position, so the next call
+                    // continues here.
+                    if pause_after_visit() {
+                        return None;
+                    }
                 }
             }
         }
         None
     }
-}
 
-impl<'de, S: AsRef<[u8]>> Within<'de, S> {
     #[inline(always)]
     fn network_kind(&self, node: &WithinNode) -> NetworkKind {
         match node.ip_int {
