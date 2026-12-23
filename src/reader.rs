@@ -328,6 +328,8 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
     /// the iterator returns the next result, so a check between results cannot
     /// stop it in time. If you do not trust the file, call
     /// [`verify()`](Self::verify) first and iterate on a thread that can block.
+    /// To check for interrupts or yield before the next result, use
+    /// [`Within::next_with_budget()`].
     ///
     /// # Example
     ///
@@ -1287,7 +1289,7 @@ mod tests {
         SearchTreeRecord, SearchTreeWalk, DATA_SECTION_SEPARATOR_SIZE, LOOKUP_INDEX_BITS_V4,
         LOOKUP_INDEX_BITS_V6,
     };
-    use crate::{MaxMindDbError, PathElement, WithinOptions};
+    use crate::{LookupResult, MaxMindDbError, PathElement, Within, WithinOptions, WithinStep};
     use ipnetwork::IpNetwork;
     use serde::Deserialize;
     use std::net::IpAddr;
@@ -2439,6 +2441,98 @@ mod tests {
         assert_eq!(networks.map(Result::unwrap).count(), 1 << 21);
     }
 
+    #[test]
+    fn test_next_with_budget_matches_next() {
+        let options = [
+            WithinOptions::default(),
+            WithinOptions::default().include_aliased_networks(),
+            WithinOptions::default().include_networks_without_data(),
+            WithinOptions::default().skip_empty_values(),
+            WithinOptions::default()
+                .include_aliased_networks()
+                .include_networks_without_data()
+                .skip_empty_values(),
+        ];
+        for (name, cidr) in [
+            ("GeoIP2-City-Test.mmdb", "89.160.20.0/24"),
+            ("GeoIP2-City-Test.mmdb", "2001::/16"),
+            // Most records in this database are empty maps.
+            ("GeoIP2-Anonymous-IP-Test.mmdb", "0.0.0.0/0"),
+            ("MaxMind-DB-test-ipv4-24.mmdb", "1.1.1.0/28"),
+            ("MaxMind-DB-test-mixed-28.mmdb", "::/64"),
+            ("MaxMind-DB-test-ipv6-32.mmdb", "::1:ffff:ffff/128"),
+        ] {
+            let reader = open_test_reader(name);
+            for options in options {
+                let networks = || reader.networks(options).unwrap();
+                assert!(networks().next().is_some(), "{name}");
+                assert_budget_matches_next(networks);
+                assert_budget_matches_next(|| {
+                    reader.within(cidr.parse().unwrap(), options).unwrap()
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn test_next_with_budget_matches_next_for_errors() {
+        let ipv4 = open_test_reader("MaxMind-DB-test-ipv4-24.mmdb");
+        let record = ipv4.node_count + DATA_SECTION_SEPARATOR_SIZE;
+
+        // The iterator continues after an invalid record, but ends after the
+        // cycle.
+        let mut bytes = ipv4.buf.clone();
+        write_record(&mut bytes, 24, 0, 0, record + ipv4.data_section_len);
+        write_record(&mut bytes, 24, 0, 1, 1);
+        write_record(&mut bytes, 24, 1, 0, record);
+        write_record(&mut bytes, 24, 1, 1, 1);
+        let reader = Reader::from_source(bytes).unwrap();
+        let networks = || reader.networks(Default::default()).unwrap();
+        assert!(networks().next().unwrap().is_err());
+        assert!(networks().nth(1).unwrap().is_ok());
+        assert!(networks().last().unwrap().is_err());
+        assert_budget_matches_next(networks);
+
+        // This reaches the limit on visits after many networks.
+        let reader = shared_node_reader(&ipv4, 32, record);
+        let networks = || reader.networks(Default::default()).unwrap();
+        assert_too_many_visits(&networks().last().unwrap().unwrap_err());
+        assert_budget_matches_next(networks);
+    }
+
+    #[test]
+    fn test_next_with_budget_pauses_within_one_step() {
+        // No network has data, so all visits belong to one step.
+        let visits = 10_000;
+        let reader = exact_visits_reader(8_191, visits);
+        for budget in [0, 1, 7, 1_000, visits as u64 + 1] {
+            let mut networks = reader.networks(Default::default()).unwrap();
+            let mut pauses = 0;
+            loop {
+                match networks.next_with_budget(budget).unwrap() {
+                    WithinStep::Item(lookup) => panic!("{budget}: {lookup:?}"),
+                    WithinStep::Paused => pauses += 1,
+                    WithinStep::Done => break,
+                }
+            }
+            assert_eq!(pauses, visits as u64 / budget.max(1), "{budget}");
+            assert!(networks.next().is_none());
+        }
+
+        // The pauses do not reset the limit on visits.
+        let (node_count, limit) = VISIT_LIMITS[0];
+        for (visits, ends_with_error) in [(limit, false), (limit + 1, true)] {
+            let reader = exact_visits_reader(node_count, visits);
+            let mut networks = reader.networks(Default::default()).unwrap();
+            let item = finish_step(&mut networks, 1_000);
+            assert_eq!(item.is_some(), ends_with_error);
+            if let Some(result) = item {
+                assert_too_many_visits(&result.unwrap_err());
+            }
+            assert!(matches!(networks.next_with_budget(1), Ok(WithinStep::Done)));
+        }
+    }
+
     // The errors match for these trees. They can differ for other trees that
     // break both limits. See `SearchTreeWalk::visit()`.
     #[test]
@@ -2756,6 +2850,57 @@ mod tests {
         write_record(&mut bytes, bits, 128, 0, 1);
         write_record(&mut bytes, bits, 128, 1, empty);
         Reader::from_source(bytes).unwrap()
+    }
+
+    /// Checks that budgeted iteration returns the same items as `next()`, also
+    /// if the calls alternate, and that it stays at the end.
+    fn assert_budget_matches_next<'a>(networks: impl Fn() -> Within<'a, Vec<u8>>) {
+        let describe = |item: Result<LookupResult<'a, Vec<u8>>, MaxMindDbError>| {
+            item.map(|lookup| (lookup.network().unwrap(), lookup.offset()))
+                .map_err(|err| err.to_string())
+        };
+        for budget in [1, 2, u64::MAX] {
+            for next_after_pause in [false, true] {
+                let mut expected = networks();
+                let mut actual = networks();
+                for index in 0.. {
+                    let item = if !next_after_pause {
+                        finish_step(&mut actual, budget)
+                    } else if index % 2 == 0 {
+                        actual.next()
+                    } else {
+                        match actual.next_with_budget(budget) {
+                            Ok(WithinStep::Item(lookup)) => Some(Ok(lookup)),
+                            Ok(WithinStep::Paused) => actual.next(),
+                            Ok(WithinStep::Done) => None,
+                            Err(err) => Some(Err(err)),
+                        }
+                    };
+                    let expected = expected.next().map(describe);
+                    assert_eq!(item.map(describe), expected, "budget {budget}");
+                    if expected.is_none() {
+                        break;
+                    }
+                }
+                assert!(finish_step(&mut actual, budget).is_none());
+                assert!(actual.next().is_none());
+            }
+        }
+    }
+
+    /// Calls `next_with_budget()` until it returns an item or the end.
+    fn finish_step<'a>(
+        networks: &mut Within<'a, Vec<u8>>,
+        budget: u64,
+    ) -> Option<Result<LookupResult<'a, Vec<u8>>, MaxMindDbError>> {
+        loop {
+            match networks.next_with_budget(budget) {
+                Ok(WithinStep::Item(lookup)) => return Some(Ok(lookup)),
+                Ok(WithinStep::Paused) => {}
+                Ok(WithinStep::Done) => return None,
+                Err(err) => return Some(Err(err)),
+            }
+        }
     }
 
     fn assert_too_many_visits(err: &MaxMindDbError) {

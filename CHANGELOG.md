@@ -1,5 +1,12 @@
 # Change Log
 
+## Unreleased
+
+- Added `Within::next_with_budget()`. It works like `next()`, but returns
+  `WithinStep::Paused` after a given amount of work and keeps its position.
+  Callers such as language bindings can use it to check for interrupts during
+  a long iteration step.
+
 ## 0.34.1 - 2026-12-22
 
 - `networks()` and `within()` now limit how many search tree nodes they visit.
