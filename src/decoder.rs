@@ -1002,9 +1002,40 @@ impl<'de> Decoder<'de> {
     }
 
     /// Skips the current encoded value without expanding pointer targets.
+    #[inline]
     pub(crate) fn skip_value(&mut self) -> DecodeResult<()> {
-        let (size, type_num) = self.size_and_type()?;
-        self.skip_value_inner(size, type_num, 0)
+        self.skip_value_with_depth(0)
+    }
+
+    // Only a hint in debug builds. See MAXIMUM_DATA_STRUCTURE_DEPTH.
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn skip_value_with_depth(&mut self, skip_depth: u16) -> DecodeResult<()> {
+        let ctrl = self.eat_byte()?;
+        let type_num = usize::from(ctrl >> 5);
+        let size = usize::from(ctrl & 0x1f);
+        match type_num {
+            TYPE_POINTER => self.skip_bytes(((size >> 3) & 0x3) + 1, "pointer"),
+            TYPE_STRING if size < 29 => self.skip_bytes(size, "string"),
+            TYPE_DOUBLE if size == 8 => self.skip_bytes(8, "double"),
+            TYPE_BYTES if size < 29 => self.skip_bytes(size, "bytes"),
+            TYPE_UINT16 if size <= 2 => self.skip_bytes(size, "u16"),
+            TYPE_UINT32 if size <= 4 => self.skip_bytes(size, "u32"),
+            _ => self.skip_value_slow(ctrl, type_num, skip_depth),
+        }
+    }
+
+    fn skip_value_slow(
+        &mut self,
+        ctrl_byte: u8,
+        mut type_num: usize,
+        skip_depth: u16,
+    ) -> DecodeResult<()> {
+        if type_num == TYPE_EXTENDED {
+            type_num = self.extended_type()?;
+        }
+        let size = self.size_from_ctrl_byte(ctrl_byte, type_num)?;
+        self.skip_value_inner(size, type_num, skip_depth)
     }
 
     /// Skips the current value and validates any referenced pointer targets.
@@ -1092,9 +1123,7 @@ impl<'de> Decoder<'de> {
                 // the destination did not request. Full database verification
                 // still validates referenced targets.
                 let pointer_size = ((size >> 3) & 0x3) + 1;
-                self.checked_offset(pointer_size, "pointer")?;
-                self.decode_pointer(size);
-                Ok(())
+                self.skip_bytes(pointer_size, "pointer")
             }
             TYPE_STRING | TYPE_BYTES => {
                 // String or Bytes - skip size bytes
@@ -1168,12 +1197,6 @@ impl<'de> Decoder<'de> {
             }
             u => Err(self.invalid_db_error(&format!("unknown data type: {u}"))),
         }
-    }
-
-    #[inline(always)]
-    fn skip_value_with_depth(&mut self, skip_depth: u16) -> DecodeResult<()> {
-        let (size, type_num) = self.size_and_type()?;
-        self.skip_value_inner(size, type_num, skip_depth)
     }
 
     /// Verifies the current value at `skip_depth`, raising `state.deepest` to
@@ -3791,7 +3814,84 @@ mod tests {
             NestedMap::deserialize(&mut Decoder::new(&maps, 0)).unwrap();
             NestedMap::deserialize(&mut Decoder::new(&maps_with_ignored, 0)).unwrap();
             NestedHashMap::deserialize(&mut Decoder::new(&maps, 0)).unwrap();
+            serde::de::IgnoredAny::deserialize(&mut Decoder::new(
+                &nested_arrays(usize::from(super::MAXIMUM_SKIPPED_DATA_STRUCTURE_DEPTH)),
+                0,
+            ))
+            .unwrap();
+            serde::de::IgnoredAny::deserialize(&mut Decoder::new(
+                &nested_maps(
+                    usize::from(super::MAXIMUM_SKIPPED_DATA_STRUCTURE_DEPTH),
+                    &[0xe0],
+                ),
+                0,
+            ))
+            .unwrap();
         });
+    }
+
+    #[test]
+    fn malformed_scalar_sizes_rejected_when_skipping() {
+        // Each buffer has a full declared payload so only the invalid scalar
+        // size check triggers, reporting the payload offset (1).
+        let cases: &[(&[u8], &str)] = &[
+            // 7-byte double (type 3, size 7)
+            (&[0x67, 0, 0, 0, 0, 0, 0, 0], "double of size 7"),
+            // 3-byte uint16 (type 5, size 3)
+            (&[0xa3, 0, 0, 0], "u16 of size 3"),
+            // 5-byte uint32 (type 6, size 5)
+            (&[0xc5, 0, 0, 0, 0, 0], "u32 of size 5"),
+        ];
+        for &(buf, expected_msg) in cases {
+            let err = serde::de::IgnoredAny::deserialize(&mut Decoder::new(buf, 0)).unwrap_err();
+            assert!(
+                matches!(
+                    *err,
+                    MaxMindDbError::InvalidDatabase {
+                        offset: Some(1),
+                        ..
+                    }
+                ),
+                "unexpected error for {expected_msg}: {err:?}"
+            );
+            assert!(
+                err.to_string().contains(expected_msg),
+                "expected '{expected_msg}' in error '{err}'"
+            );
+        }
+    }
+
+    #[test]
+    fn ignored_inline_and_extended_length_boundaries() {
+        // Exercise the 28-byte (inline fast path) vs 29-byte (extended length)
+        // boundary for both strings (type 2 = 0x40) and byte arrays (type 4 = 0x80),
+        // verifying that a following scalar decodes at the exact continuation offset.
+        for type_bits in [0x40_u8, 0x80_u8] {
+            for len in [28_usize, 29_usize] {
+                // 2-element array: [skipped string/bytes, u16(42)]
+                let mut buf = vec![0x02, 0x04];
+                if len < 29 {
+                    buf.push(type_bits | (len as u8));
+                } else {
+                    buf.push(type_bits | 29);
+                    buf.push((len - 29) as u8);
+                }
+                buf.resize(buf.len() + len, b'x');
+
+                // Truncated payload must fail.
+                assert!(serde::de::IgnoredAny::deserialize(&mut Decoder::new(
+                    &buf[2..buf.len() - 1],
+                    0
+                ))
+                .is_err());
+
+                // Append u16(42) and verify exact cursor advance across the skipped value.
+                buf.extend_from_slice(&[0xa1, 42]);
+                let (_, trailing): (serde::de::IgnoredAny, u16) =
+                    Deserialize::deserialize(&mut Decoder::new(&buf, 0)).unwrap();
+                assert_eq!(trailing, 42);
+            }
+        }
     }
 
     #[test]
