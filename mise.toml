@@ -4,6 +4,7 @@ locked = true
 
 [tools]
 node = "latest"
+rust = "latest"
 "cargo:cargo-fuzz" = "latest"
 "github:houseabsolute/precious" = "latest"
 "npm:prettier" = "latest"

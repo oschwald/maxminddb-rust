@@ -7,7 +7,7 @@ From the repository root, run these commands.
 
 ```sh
 git submodule update --init
-mise install --locked cargo:cargo-fuzz
+mise install --locked rust cargo:cargo-fuzz
 mise exec cargo:cargo-fuzz -- cargo +nightly fuzz list
 ```
 
