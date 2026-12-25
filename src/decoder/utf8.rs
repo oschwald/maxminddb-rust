@@ -351,6 +351,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn exhaustive_one_and_two_byte_sequences() {
         check_all_paths(&[]);
         for b0 in 0u8..=255 {
@@ -364,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn boundary_three_and_four_byte_sequences() {
         let interesting = [
             0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0,
@@ -418,13 +420,23 @@ mod tests {
 
         // Place each sample at every prefix length 0..=40 so sequences straddle
         // 16-byte and 32-byte boundaries and end at exact lengths 16, 32, 48.
+        let prefix_lens: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 14, 15, 16, 31, 32]
+        } else {
+            (0..=40).collect()
+        };
+        let suffix_lens: &[usize] = if cfg!(miri) {
+            &[1, 16]
+        } else {
+            &[1, 2, 3, 15, 16, 17]
+        };
         for &sample in samples {
-            for prefix_len in 0..=40 {
+            for &prefix_len in &prefix_lens {
                 let mut buf = vec![b'a'; prefix_len];
                 buf.extend_from_slice(sample);
                 check_all_paths(&buf);
                 // Also test with trailing ASCII up to 16/32/48 boundary.
-                for suffix_len in [1, 2, 3, 15, 16, 17] {
+                for &suffix_len in suffix_lens {
                     let mut extended = buf.clone();
                     extended.resize(buf.len() + suffix_len, b'z');
                     check_all_paths(&extended);

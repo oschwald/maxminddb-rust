@@ -1642,7 +1642,8 @@ mod tests {
             let mask = u32::MAX >> (32 - bits);
             let mut state = 0x4D59_5DF4_D0F3_3173_u64;
             let mut buf = [0u8; 24];
-            for sample in 0..65_536 {
+            let samples = if cfg!(miri) { 64 } else { 65_536 };
+            for sample in 0..samples {
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1_442_695_040_888_963_407);
