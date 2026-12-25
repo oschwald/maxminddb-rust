@@ -1,5 +1,10 @@
 # Change Log
 
+## Unreleased
+
+- The reader looks up IPv4 and IPv6 addresses faster via wider prefix tables
+  (up to 6,480 bytes per reader) and tighter search-tree traversal.
+
 ## 0.34.1 - 2026-12-22
 
 - `networks()` and `within()` now limit how many search tree nodes they visit.
