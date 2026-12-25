@@ -16,6 +16,7 @@ use serde::forward_to_deserialize_any;
 use crate::error::MaxMindDbError;
 
 mod key;
+mod utf8;
 mod verification;
 use key::KeyKind;
 pub(crate) use verification::VerificationState;
@@ -751,10 +752,18 @@ impl<'de> Decoder<'de> {
 
     #[inline(always)]
     fn decode_string(&mut self, size: usize) -> DecodeResult<&'de str> {
+        let start = self.current_ptr;
         let new_offset = self.checked_offset(size, "string")?;
-        let bytes = self.slice(self.current_ptr, new_offset);
         self.current_ptr = new_offset;
-        self.string_from_bytes(bytes)
+        if cfg!(feature = "unsafe-str-decode") && self.state & METADATA_MASK == 0 {
+            let bytes = self.slice(start, new_offset);
+            // SAFETY: With `unsafe-str-decode`, the caller guarantees that all
+            // data-section strings are valid UTF-8. Metadata strings are always
+            // validated below.
+            return Ok(unsafe { std::str::from_utf8_unchecked(bytes) });
+        }
+        // SAFETY: `checked_offset` proved `start + size == new_offset <= self.buf.len()`.
+        unsafe { utf8::str_from_buf(self.buf, start, size) }
             .ok_or_else(|| self.invalid_db_error("invalid UTF-8 in string"))
     }
 
@@ -766,13 +775,12 @@ impl<'de> Decoder<'de> {
     /// only exists in builds with the feature.
     #[inline(always)]
     fn string_from_bytes(&self, bytes: &'de [u8]) -> Option<&'de str> {
-        let skip_check = cfg!(feature = "unsafe-str-decode") && self.state & METADATA_MASK == 0;
-        if skip_check || is_ascii(bytes) {
-            // SAFETY: ASCII is valid UTF-8. With unsafe-str-decode, the caller
-            // must ensure that all data-section strings are valid UTF-8.
+        if cfg!(feature = "unsafe-str-decode") && self.state & METADATA_MASK == 0 {
+            // SAFETY: With `unsafe-str-decode`, the caller guarantees that all
+            // data-section strings are valid UTF-8.
             return Some(unsafe { std::str::from_utf8_unchecked(bytes) });
         }
-        std::str::from_utf8(bytes).ok()
+        utf8::str_from_bytes(bytes)
     }
 
     // ========== Navigation methods for path decoding and verification ==========
@@ -1959,20 +1967,7 @@ impl<'de> de::VariantAccess<'de> for MapVariantAccess<'_, 'de> {
 
 #[inline]
 fn is_ascii(bytes: &[u8]) -> bool {
-    // Overlapping word reads cover short strings without a byte-by-byte tail.
-    match bytes.len() {
-        4..=7 => {
-            let first = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
-            let last = u32::from_ne_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
-            (first | last) & 0x8080_8080 == 0
-        }
-        8..=16 => {
-            let first = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-            let last = u64::from_ne_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
-            (first | last) & 0x8080_8080_8080_8080 == 0
-        }
-        _ => bytes.is_ascii(),
-    }
+    utf8::is_ascii(bytes)
 }
 
 #[cfg(test)]
