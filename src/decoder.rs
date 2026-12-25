@@ -96,7 +96,7 @@ macro_rules! decode_int_like {
                     let new_offset = self
                         .current_ptr
                         .checked_add(size)
-                        .filter(|&offset| offset <= self.limit)
+                        .filter(|&offset| offset <= self.buf.len())
                         .ok_or_else(|| {
                             self.invalid_db_error(&format!("{} of size {}", $label, size))
                         })?;
@@ -176,7 +176,6 @@ enum Value<'a, 'de> {
 #[derive(Debug)]
 pub(crate) struct Decoder<'de> {
     buf: &'de [u8],
-    limit: usize,
     current_ptr: usize,
     state: u32,
     payload_remaining: u32,
@@ -184,14 +183,9 @@ pub(crate) struct Decoder<'de> {
 
 impl<'de> Decoder<'de> {
     /// Creates a decoder over all of `buf`.
-    ///
-    /// `slice` and `eat_byte` use unchecked reads that rely on
-    /// `limit <= buf.len()`. Taking the limit from `buf` itself keeps that
-    /// invariant true without a separate check.
     pub(crate) fn new(buf: &'de [u8], start_ptr: usize) -> Decoder<'de> {
         Decoder {
             buf,
-            limit: buf.len(),
             current_ptr: start_ptr,
             state: 0,
             payload_remaining: MAXIMUM_DATA_STRUCTURE_BYTES as u32,
@@ -240,10 +234,7 @@ impl<'de> Decoder<'de> {
             "decoder limit {limit} exceeds buffer length {}",
             buf.len()
         );
-        Decoder {
-            limit,
-            ..Decoder::new(buf, start_ptr)
-        }
+        Decoder::new(&buf[..limit], start_ptr)
     }
 
     #[inline(always)]
@@ -392,7 +383,7 @@ impl<'de> Decoder<'de> {
     #[inline(always)]
     fn checked_offset(&self, size: usize, label: &str) -> DecodeResult<usize> {
         let new_offset = self.current_ptr.wrapping_add(size);
-        if new_offset < self.current_ptr || new_offset > self.limit {
+        if new_offset < self.current_ptr || new_offset > self.buf.len() {
             return Err(self.invalid_db_error(&format!("{label} of size {size}")));
         }
         Ok(new_offset)
@@ -401,18 +392,15 @@ impl<'de> Decoder<'de> {
     #[inline(always)]
     fn slice(&self, start: usize, end: usize) -> &'de [u8] {
         debug_assert!(start <= end);
-        debug_assert!(end <= self.limit);
-        debug_assert!(self.limit <= self.buf.len());
-        // SAFETY: `Decoder::new` sets `limit` to `buf.len()`, and the
-        // test-only `new_with_limit` asserts `limit <= buf.len()`. All callers
-        // reach this helper only after checking `end <= limit`.
+        debug_assert!(end <= self.buf.len());
+        // SAFETY: All callers reach this helper only after checking `end <= self.buf.len()`.
         unsafe { self.buf.get_unchecked(start..end) }
     }
 
     #[inline(always)]
     fn skip_bytes(&mut self, size: usize, label: &str) -> DecodeResult<()> {
-        debug_assert!(self.current_ptr <= self.limit);
-        if size > self.limit - self.current_ptr {
+        debug_assert!(self.current_ptr <= self.buf.len());
+        if size > self.buf.len() - self.current_ptr {
             return Err(self.invalid_db_error(&format!("{label} of size {size}")));
         }
         self.current_ptr += size;
@@ -421,13 +409,10 @@ impl<'de> Decoder<'de> {
 
     #[inline(always)]
     fn eat_byte(&mut self) -> DecodeResult<u8> {
-        if self.current_ptr >= self.limit {
+        if self.current_ptr >= self.buf.len() {
             return Err(self.invalid_db_error("unexpected end of buffer"));
         }
-        debug_assert!(self.limit <= self.buf.len());
-        // SAFETY: The check above proves `current_ptr < limit`. `Decoder::new`
-        // sets `limit` to `buf.len()`, and the test-only `new_with_limit`
-        // asserts `limit <= buf.len()`.
+        // SAFETY: The check above proves `current_ptr < self.buf.len()`.
         let b = unsafe { *self.buf.get_unchecked(self.current_ptr) };
         self.current_ptr += 1;
         Ok(b)
@@ -661,24 +646,16 @@ impl<'de> Decoder<'de> {
         let new_offset = self
             .current_ptr
             .checked_add(size)
-            .filter(|&offset| offset <= self.limit)
+            .filter(|&offset| offset <= self.buf.len())
             .ok_or_else(|| self.invalid_db_error(&format!("{label} of size {}", size)))?;
-        let p = self.current_ptr;
-        let value = match size {
-            0 => 0,
-            1 => self.buf[p] as u32,
-            2 => ((self.buf[p] as u32) << 8) | self.buf[p + 1] as u32,
-            3 => {
-                ((self.buf[p] as u32) << 16)
-                    | ((self.buf[p + 1] as u32) << 8)
-                    | self.buf[p + 2] as u32
-            }
-            _ => {
-                ((self.buf[p] as u32) << 24)
-                    | ((self.buf[p + 1] as u32) << 16)
-                    | ((self.buf[p + 2] as u32) << 8)
-                    | self.buf[p + 3] as u32
-            }
+        let bytes = self.slice(self.current_ptr, new_offset);
+        let value = match bytes {
+            [] => 0,
+            [b0] => u32::from(*b0),
+            [b0, b1] => (u32::from(*b0) << 8) | u32::from(*b1),
+            [b0, b1, b2] => (u32::from(*b0) << 16) | (u32::from(*b1) << 8) | u32::from(*b2),
+            [b0, b1, b2, b3] => u32::from_be_bytes([*b0, *b1, *b2, *b3]),
+            _ => unreachable!(),
         };
         self.current_ptr = new_offset;
         Ok(value)
@@ -697,13 +674,14 @@ impl<'de> Decoder<'de> {
         let new_offset = self
             .current_ptr
             .checked_add(size)
-            .filter(|&offset| offset <= self.limit)
+            .filter(|&offset| offset <= self.buf.len())
             .ok_or_else(|| self.invalid_db_error(&format!("u16 of size {}", size)))?;
-        let p = self.current_ptr;
-        let value = match size {
-            0 => 0,
-            1 => self.buf[p] as u16,
-            _ => ((self.buf[p] as u16) << 8) | self.buf[p + 1] as u16,
+        let bytes = self.slice(self.current_ptr, new_offset);
+        let value = match bytes {
+            [] => 0,
+            [b0] => u16::from(*b0),
+            [b0, b1] => u16::from_be_bytes([*b0, *b1]),
+            _ => unreachable!(),
         };
         self.current_ptr = new_offset;
         Ok(value)
@@ -727,21 +705,22 @@ impl<'de> Decoder<'de> {
         // The five control bits are SSVVV. For a one-byte pointer, SS is
         // zero and VVV holds the high three bits of the target offset.
         debug_assert!(size < 32);
-        let pointer_size = (size >> 3) + 1;
         let p = self.current_ptr;
-        let limit = self.limit;
-        if pointer_size == 1 && p < limit {
+        let len = self.buf.len();
+        if size < 8 && p < len {
             self.current_ptr = p + 1;
-            return (size << 8) | usize::from(self.buf[p]);
+            // SAFETY: `p < self.buf.len()`.
+            return (size << 8) | usize::from(unsafe { *self.buf.get_unchecked(p) });
         }
 
+        let pointer_size = (size >> 3) + 1;
         let new_offset = match p.checked_add(pointer_size) {
-            Some(offset) if offset <= limit => offset,
+            Some(offset) if offset <= len => offset,
             _ => {
                 // Clamp to the end of the buffer so the next decode step fails
                 // with a normal bounds error instead of panicking here.
-                self.current_ptr = limit;
-                return limit;
+                self.current_ptr = len;
+                return len;
             }
         };
         let pointer_bytes = self.slice(p, new_offset);
@@ -895,7 +874,7 @@ impl<'de> Decoder<'de> {
             .current_ptr
             .checked_add(size)
             .ok_or_else(|| self.invalid_db_error("string length exceeds buffer"))?;
-        if new_offset > self.limit {
+        if new_offset > self.buf.len() {
             return Err(self.invalid_db_error("string length exceeds buffer"));
         }
         let bytes = self.slice(self.current_ptr, new_offset);
@@ -1067,7 +1046,7 @@ impl<'de> Decoder<'de> {
 
     #[inline(always)]
     pub(crate) fn validate_skip_end(&mut self) -> DecodeResult<()> {
-        if self.current_ptr > self.limit {
+        if self.current_ptr > self.buf.len() {
             return Err(self.invalid_db_error("skipped value extends beyond buffer"));
         }
         Ok(())
@@ -1658,7 +1637,7 @@ impl<'de: 'a, 'a> de::Deserializer<'de> for &'a mut Decoder<'de> {
         // Only a single-entry map can carry a payload. An inline string
         // names a unit variant, so let the seed read its length once.
         // For other encodings, peek through any pointer to check for a map.
-        let inline_string = self.current_ptr < self.limit
+        let inline_string = self.current_ptr < self.buf.len()
             && usize::from(self.buf[self.current_ptr] >> 5) == TYPE_STRING;
         let kind = if inline_string {
             TYPE_STRING
@@ -1750,17 +1729,18 @@ impl<'de> SeqAccess<'de> for ArrayAccess<'_, 'de> {
         // Never let a corrupt declared count drive an allocation larger than
         // the remaining encoded data can possibly fill.
         // Cursor advances are checked, so ordinary subtraction is sufficient.
-        debug_assert!(self.de.current_ptr <= self.de.limit);
-        Some(self.count.min(self.de.limit - self.de.current_ptr))
+        debug_assert!(self.de.current_ptr <= self.de.buf.len());
+        Some(self.count.min(self.de.buf.len() - self.de.current_ptr))
     }
 
+    #[inline]
     fn next_element_seed<T>(&mut self, seed: T) -> DecodeResult<Option<T::Value>>
     where
         T: DeserializeSeed<'de>,
     {
         // Check if there are no more elements.
         if self.count == 0 {
-            if self.de.current_ptr > self.de.limit {
+            if self.de.current_ptr > self.de.buf.len() {
                 return Err(self
                     .de
                     .invalid_db_error("skipped value extends beyond buffer"));
@@ -1788,8 +1768,8 @@ impl<'de, const BUDGETED: bool> MapAccess<'de> for MapAccessor<'_, 'de, BUDGETED
     fn size_hint(&self) -> Option<usize> {
         // Each map entry needs at least one control byte for both key and value.
         // Cursor advances are checked, so ordinary subtraction is sufficient.
-        debug_assert!(self.de.current_ptr <= self.de.limit);
-        Some((self.count / 2).min((self.de.limit - self.de.current_ptr) / 2))
+        debug_assert!(self.de.current_ptr <= self.de.buf.len());
+        Some((self.count / 2).min((self.de.buf.len() - self.de.current_ptr) / 2))
     }
 
     #[inline]
@@ -1799,7 +1779,7 @@ impl<'de, const BUDGETED: bool> MapAccess<'de> for MapAccessor<'_, 'de, BUDGETED
     {
         // Check if there are no more entries.
         if self.count == 0 {
-            if self.de.current_ptr > self.de.limit {
+            if self.de.current_ptr > self.de.buf.len() {
                 return Err(self
                     .de
                     .invalid_db_error("skipped value extends beyond buffer"));
@@ -2584,7 +2564,7 @@ mod tests {
     fn test_skip_value_for_verification_rejects_truncated_pointer_payload() {
         let mut decoder = Decoder::new(&[0x28], 0);
         let err = decoder
-            .skip_value_for_verification(&mut VerificationState::new(decoder.limit))
+            .skip_value_for_verification(&mut VerificationState::new(decoder.buf.len()))
             .unwrap_err();
 
         assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
@@ -2642,7 +2622,7 @@ mod tests {
 
             let mut decoder = Decoder::new(&buf, 0);
             decoder
-                .skip_value_for_verification(&mut VerificationState::new(decoder.limit))
+                .skip_value_for_verification(&mut VerificationState::new(decoder.buf.len()))
                 .unwrap();
             assert_eq!(decoder.offset(), 15);
         }
@@ -2941,7 +2921,7 @@ mod tests {
 
             let mut decoder = Decoder::new(&encoded, 0);
             let err = decoder
-                .skip_value_for_verification(&mut VerificationState::new(decoder.limit))
+                .skip_value_for_verification(&mut VerificationState::new(decoder.buf.len()))
                 .unwrap_err();
             assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
 
@@ -4206,7 +4186,7 @@ mod tests {
         // Extended bool type with an invalid size value of two.
         let mut decoder = Decoder::new(&[0x02, 0x07], 0);
         let err = decoder
-            .skip_value_for_verification(&mut VerificationState::new(decoder.limit))
+            .skip_value_for_verification(&mut VerificationState::new(decoder.buf.len()))
             .unwrap_err();
 
         assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
@@ -4712,7 +4692,7 @@ mod tests {
 
         let mut decoder = Decoder::new(&buf, 0);
         let err = decoder
-            .skip_value_for_verification(&mut VerificationState::new(decoder.limit))
+            .skip_value_for_verification(&mut VerificationState::new(decoder.buf.len()))
             .unwrap_err();
 
         assert!(matches!(*err, MaxMindDbError::InvalidDatabase { .. }));
