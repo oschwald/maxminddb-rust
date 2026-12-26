@@ -18,9 +18,10 @@ The `mmap` feature includes the memory-mapped reader in the docs.
 
 ## Development tools
 
-[mise](https://mise.jdx.dev) installs the versions of Precious, Prettier,
-Node.js, and cargo-fuzz in `mise.lock`. Run `mise install --locked` in the
-repository. The linters also use rustfmt and Clippy from your Rust toolchain.
+[mise](https://mise.jdx.dev) installs the versions of Rust, Precious,
+Prettier, Node.js, and cargo-fuzz in `mise.lock`. Run `mise install --locked`
+in the repository. The linters also use rustfmt and Clippy from that Rust
+toolchain.
 
 Run `mise exec -- precious lint --all` to check the whole repository.
 To check staged files before each commit, activate mise in your shell

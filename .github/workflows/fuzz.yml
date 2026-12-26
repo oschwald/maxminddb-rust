@@ -38,7 +38,7 @@ jobs:
           install: false
 
       - name: Install cargo-fuzz
-        run: mise install --locked cargo:cargo-fuzz
+        run: mise install --locked rust cargo:cargo-fuzz
 
       # The key is unique per run, so each saved corpus is a new entry and
       # the next run restores the most recent one through restore-keys.

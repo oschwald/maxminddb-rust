@@ -100,8 +100,17 @@ jobs:
 
       # Isolation is disabled so the tests can read databases from test-data.
       # Tests that are too slow under Miri are marked `cfg_attr(miri, ignore)`.
-      - name: Run decoder unit tests under Miri
-        run: cargo miri test --lib decoder::tests
+      - name: Run decoder and reader unit tests under Miri
+        run: >-
+          cargo miri test --lib --
+          decoder::tests
+          decoder::utf8::tests
+          reader::tests::ipv4_walk_matches_bitwise_reference
+          reader::tests::ipv6_walk_preserves_prefixes_across_word_boundaries
+          reader::tests::packed_
+          reader::tests::truncated_search_tree_panics_before_unchecked_reads
+          reader::tests::readers_build_prefix_tables_that_skip_tree_levels
+          reader::tests::lookup_index_preserves_missing_ipv4_subtree
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
 
