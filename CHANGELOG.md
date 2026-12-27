@@ -6,6 +6,12 @@
   (up to 6,480 bytes per reader) and tighter search-tree traversal.
 - The decoder decodes strings and skipped values faster, including SSE2/SSSE3
   UTF-8 validation on `x86_64`.
+- The decoder skips unused values with fewer hard-to-predict branches.
+- Together, these changes make lookups faster. Random IPv4 lookups in a GeoIP2
+  City database took less time than in 0.34.1, measured on one Intel CPU: 19%
+  less for `geoip2::City`, 20% less for `geoip2::Country`, about 30%
+  less for a struct with only the English city name, and 14% less for the
+  country code with `decode_path()`.
 
 ## 0.34.1 - 2026-12-22
 

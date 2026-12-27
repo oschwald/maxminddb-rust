@@ -89,6 +89,29 @@ const METADATA_MASK: u32 = 1 << 28;
 /// not explicitly request, so keep the limit below small default thread stacks.
 const MAXIMUM_SKIPPED_DATA_STRUCTURE_DEPTH: u16 = 128;
 
+const NO_INLINE_LEN: usize = 0xff;
+
+/// Payload length for each control byte that gives a valid length on its own,
+/// or `NO_INLINE_LEN`. Skipping looks the length up instead of branching on the
+/// type, because the mix of types in a record is hard to predict.
+static INLINE_PAYLOAD_LEN: [u8; 256] = {
+    let mut table = [NO_INLINE_LEN as u8; 256];
+    let mut ctrl = 0;
+    while ctrl < 256 {
+        let size = ctrl & 0x1f;
+        match ctrl >> 5 {
+            TYPE_POINTER => table[ctrl] = (size >> 3) as u8 + 1,
+            TYPE_STRING | TYPE_BYTES if size < 29 => table[ctrl] = size as u8,
+            TYPE_DOUBLE if size == 8 => table[ctrl] = 8,
+            TYPE_UINT16 if size <= 2 => table[ctrl] = size as u8,
+            TYPE_UINT32 if size <= 4 => table[ctrl] = size as u8,
+            _ => {}
+        }
+        ctrl += 1;
+    }
+    table
+};
+
 macro_rules! decode_int_like {
     ($name:ident, $ty:ty, $max_size:expr, $label:literal, $zero:expr) => {
         fn $name(&mut self, size: usize) -> DecodeResult<$ty> {
@@ -1020,17 +1043,13 @@ impl<'de> Decoder<'de> {
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn skip_value_with_depth(&mut self, skip_depth: u16) -> DecodeResult<()> {
         let ctrl = self.eat_byte()?;
-        let type_num = usize::from(ctrl >> 5);
-        let size = usize::from(ctrl & 0x1f);
-        match type_num {
-            TYPE_POINTER => self.skip_bytes(((size >> 3) & 0x3) + 1, "pointer"),
-            TYPE_STRING if size < 29 => self.skip_bytes(size, "string"),
-            TYPE_DOUBLE if size == 8 => self.skip_bytes(8, "double"),
-            TYPE_BYTES if size < 29 => self.skip_bytes(size, "bytes"),
-            TYPE_UINT16 if size <= 2 => self.skip_bytes(size, "u16"),
-            TYPE_UINT32 if size <= 4 => self.skip_bytes(size, "u32"),
-            _ => self.skip_value_slow(ctrl, type_num, skip_depth),
+        let len = usize::from(INLINE_PAYLOAD_LEN[usize::from(ctrl)]);
+        if len != NO_INLINE_LEN && len <= self.buf.len() - self.current_ptr {
+            self.current_ptr += len;
+            return Ok(());
         }
+        // This also reports the error for a payload that passes the end.
+        self.skip_value_slow(ctrl, usize::from(ctrl >> 5), skip_depth)
     }
 
     fn skip_value_slow(
@@ -1186,25 +1205,64 @@ impl<'de> Decoder<'de> {
                 // Map - skip size key-value pairs
                 self.reserve_container_values(size, TYPE_MAP)?;
                 let child_depth = self.check_skip_depth(skip_depth)?;
-                for _ in 0..size {
-                    // key
-                    self.skip_value_with_depth(child_depth)?;
-                    // value
-                    self.skip_value_with_depth(child_depth)?;
-                }
-                Ok(())
+                self.skip_values::<true>(size, child_depth)
             }
             TYPE_ARRAY => {
                 // Array - skip size elements
                 self.reserve_container_values(size, TYPE_ARRAY)?;
                 let child_depth = self.check_skip_depth(skip_depth)?;
-                for _ in 0..size {
-                    self.skip_value_with_depth(child_depth)?;
-                }
-                Ok(())
+                self.skip_values::<false>(size, child_depth)
             }
             u => Err(self.invalid_db_error(&format!("unknown data type: {u}"))),
         }
+    }
+
+    /// Skips `count` consecutive values, or `count` entries of a map, keeping
+    /// the cursor in a local while `INLINE_PAYLOAD_LEN` covers them.
+    #[inline]
+    fn skip_values<const MAP: bool>(&mut self, count: usize, skip_depth: u16) -> DecodeResult<()> {
+        let mut ptr = self.current_ptr;
+        for _ in 0..count {
+            if MAP {
+                ptr = self.skip_value_at::<true>(ptr, skip_depth)?;
+            }
+            ptr = self.skip_value_at::<false>(ptr, skip_depth)?;
+        }
+        self.current_ptr = ptr;
+        Ok(())
+    }
+
+    /// Skips the value at `ptr` and returns the position after it. Updates
+    /// `current_ptr` only for a value that `INLINE_PAYLOAD_LEN` does not cover.
+    // Only a hint in debug builds. See MAXIMUM_DATA_STRUCTURE_DEPTH.
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn skip_value_at<const KEY: bool>(
+        &mut self,
+        ptr: usize,
+        skip_depth: u16,
+    ) -> DecodeResult<usize> {
+        if let Some(&ctrl) = self.buf.get(ptr) {
+            let remaining = self.buf.len() - ptr;
+            if KEY {
+                // Most keys are pointers that take two or three bytes with the
+                // control byte. A predicted branch to a constant advance avoids
+                // waiting for `ctrl`. Match on the kind before the bounds, so an
+                // inline key costs only two compares.
+                match ctrl >> 3 {
+                    0b00100 if remaining >= 2 => return Ok(ptr + 2),
+                    0b00101 if remaining >= 3 => return Ok(ptr + 3),
+                    _ => {}
+                }
+            }
+            let len = usize::from(INLINE_PAYLOAD_LEN[usize::from(ctrl)]);
+            if len != NO_INLINE_LEN && len < remaining {
+                return Ok(ptr + 1 + len);
+            }
+        }
+        self.current_ptr = ptr;
+        self.skip_value_with_depth(skip_depth)?;
+        Ok(self.current_ptr)
     }
 
     /// Verifies the current value at `skip_depth`, raising `state.deepest` to
@@ -1979,7 +2037,7 @@ mod tests {
 
     use crate::{deserialize_any_with_raw_strings, MaxMindDbError, Reader};
 
-    use super::{DecodeResult, Decoder, VerificationState};
+    use super::{DecodeResult, Decoder, VerificationState, TYPE_ARRAY, TYPE_MAP};
 
     #[derive(Debug, PartialEq)]
     enum RawValue<'de> {
@@ -2222,6 +2280,59 @@ mod tests {
 
         fn visit_byte_buf<E>(self, value: Vec<u8>) -> Result<Self::Value, E> {
             Ok(OwnedBytes(value))
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn skip_fast_paths_match_the_general_parser() {
+        fn skip_general(decoder: &mut Decoder<'_>) -> DecodeResult<()> {
+            let (size, kind) = decoder.size_and_type()?;
+            let children = match kind {
+                TYPE_MAP => size * 2,
+                TYPE_ARRAY => size,
+                _ => return decoder.skip_value_inner(size, kind, 1),
+            };
+            // Walk containers here, so this shares no loop with the tested code.
+            decoder.reserve_container_values(size, kind)?;
+            (0..children).try_for_each(|_| skip_general(decoder))
+        }
+
+        for ctrl in 0..=u8::MAX {
+            for filler in [0, 1, 0x40] {
+                for len in 0..40 {
+                    let mut value = vec![filler; len + 1];
+                    value[0] = ctrl;
+                    // The bytes under test stand alone, then are the value and the
+                    // key of a one-entry map, and the only element of an array.
+                    // Then they follow other children, including keys of each kind.
+                    for prefix in [
+                        &[][..],
+                        &[0xe1, 0x40],
+                        &[0xe1],
+                        &[0x01, 0x04],
+                        &[
+                            0xe4, 0x20, 0, 0x40, 0x28, 0, 0, 0x40, 0x20, 0, 0x40, 0x41, b'a',
+                        ],
+                        &[0xe3, 0x28, 0, 0, 0x40, 0x20, 0, 0x40],
+                        &[0x05, 0x04, 0x40, 0x40, 0x40, 0x40],
+                    ] {
+                        let buf = [prefix, &value].concat();
+                        let mut fast = Decoder::new(&buf, 0);
+                        let actual = fast.skip_value();
+
+                        let mut general = Decoder::new(&buf, 0);
+                        let expected = skip_general(&mut general);
+
+                        assert_eq!(
+                            actual.map_err(|e| e.to_string()),
+                            expected.map_err(|e| e.to_string()),
+                            "{buf:x?}"
+                        );
+                        assert_eq!(fast.current_ptr, general.current_ptr, "{buf:x?}");
+                    }
+                }
+            }
         }
     }
 
