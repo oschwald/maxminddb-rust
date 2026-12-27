@@ -1065,28 +1065,6 @@ impl<'de> Decoder<'de> {
         self.skip_value_inner(size, type_num, skip_depth)
     }
 
-    /// Skips `count` consecutive values, keeping the cursor in a local while
-    /// `INLINE_PAYLOAD_LEN` covers them.
-    #[inline]
-    fn skip_values(&mut self, count: usize, skip_depth: u16) -> DecodeResult<()> {
-        let buf = self.buf;
-        let mut ptr = self.current_ptr;
-        for _ in 0..count {
-            if let Some(&ctrl) = buf.get(ptr) {
-                let len = usize::from(INLINE_PAYLOAD_LEN[usize::from(ctrl)]);
-                if len != NO_INLINE_LEN && len < buf.len() - ptr {
-                    ptr += 1 + len;
-                    continue;
-                }
-            }
-            self.current_ptr = ptr;
-            self.skip_value_with_depth(skip_depth)?;
-            ptr = self.current_ptr;
-        }
-        self.current_ptr = ptr;
-        Ok(())
-    }
-
     /// Skips the current value and validates any referenced pointer targets.
     pub(crate) fn skip_value_for_verification(
         &mut self,
@@ -1227,16 +1205,64 @@ impl<'de> Decoder<'de> {
                 // Map - skip size key-value pairs
                 self.reserve_container_values(size, TYPE_MAP)?;
                 let child_depth = self.check_skip_depth(skip_depth)?;
-                self.skip_values(size * 2, child_depth)
+                self.skip_values::<true>(size, child_depth)
             }
             TYPE_ARRAY => {
                 // Array - skip size elements
                 self.reserve_container_values(size, TYPE_ARRAY)?;
                 let child_depth = self.check_skip_depth(skip_depth)?;
-                self.skip_values(size, child_depth)
+                self.skip_values::<false>(size, child_depth)
             }
             u => Err(self.invalid_db_error(&format!("unknown data type: {u}"))),
         }
+    }
+
+    /// Skips `count` consecutive values, or `count` entries of a map, keeping
+    /// the cursor in a local while `INLINE_PAYLOAD_LEN` covers them.
+    #[inline]
+    fn skip_values<const MAP: bool>(&mut self, count: usize, skip_depth: u16) -> DecodeResult<()> {
+        let mut ptr = self.current_ptr;
+        for _ in 0..count {
+            if MAP {
+                ptr = self.skip_value_at::<true>(ptr, skip_depth)?;
+            }
+            ptr = self.skip_value_at::<false>(ptr, skip_depth)?;
+        }
+        self.current_ptr = ptr;
+        Ok(())
+    }
+
+    /// Skips the value at `ptr` and returns the position after it. Updates
+    /// `current_ptr` only for a value that `INLINE_PAYLOAD_LEN` does not cover.
+    // Only a hint in debug builds. See MAXIMUM_DATA_STRUCTURE_DEPTH.
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn skip_value_at<const KEY: bool>(
+        &mut self,
+        ptr: usize,
+        skip_depth: u16,
+    ) -> DecodeResult<usize> {
+        if let Some(&ctrl) = self.buf.get(ptr) {
+            let remaining = self.buf.len() - ptr;
+            if KEY {
+                // Most keys are pointers that take two or three bytes with the
+                // control byte. A predicted branch to a constant advance avoids
+                // waiting for `ctrl`. Match on the kind before the bounds, so an
+                // inline key costs only two compares.
+                match ctrl >> 3 {
+                    0b00100 if remaining >= 2 => return Ok(ptr + 2),
+                    0b00101 if remaining >= 3 => return Ok(ptr + 3),
+                    _ => {}
+                }
+            }
+            let len = usize::from(INLINE_PAYLOAD_LEN[usize::from(ctrl)]);
+            if len != NO_INLINE_LEN && len < remaining {
+                return Ok(ptr + 1 + len);
+            }
+        }
+        self.current_ptr = ptr;
+        self.skip_value_with_depth(skip_depth)?;
+        Ok(self.current_ptr)
     }
 
     /// Verifies the current value at `skip_depth`, raising `state.deepest` to
