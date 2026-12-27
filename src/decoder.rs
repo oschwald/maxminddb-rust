@@ -1065,6 +1065,28 @@ impl<'de> Decoder<'de> {
         self.skip_value_inner(size, type_num, skip_depth)
     }
 
+    /// Skips `count` consecutive values, keeping the cursor in a local while
+    /// `INLINE_PAYLOAD_LEN` covers them.
+    #[inline]
+    fn skip_values(&mut self, count: usize, skip_depth: u16) -> DecodeResult<()> {
+        let buf = self.buf;
+        let mut ptr = self.current_ptr;
+        for _ in 0..count {
+            if let Some(&ctrl) = buf.get(ptr) {
+                let len = usize::from(INLINE_PAYLOAD_LEN[usize::from(ctrl)]);
+                if len != NO_INLINE_LEN && len < buf.len() - ptr {
+                    ptr += 1 + len;
+                    continue;
+                }
+            }
+            self.current_ptr = ptr;
+            self.skip_value_with_depth(skip_depth)?;
+            ptr = self.current_ptr;
+        }
+        self.current_ptr = ptr;
+        Ok(())
+    }
+
     /// Skips the current value and validates any referenced pointer targets.
     pub(crate) fn skip_value_for_verification(
         &mut self,
@@ -1205,22 +1227,13 @@ impl<'de> Decoder<'de> {
                 // Map - skip size key-value pairs
                 self.reserve_container_values(size, TYPE_MAP)?;
                 let child_depth = self.check_skip_depth(skip_depth)?;
-                for _ in 0..size {
-                    // key
-                    self.skip_value_with_depth(child_depth)?;
-                    // value
-                    self.skip_value_with_depth(child_depth)?;
-                }
-                Ok(())
+                self.skip_values(size * 2, child_depth)
             }
             TYPE_ARRAY => {
                 // Array - skip size elements
                 self.reserve_container_values(size, TYPE_ARRAY)?;
                 let child_depth = self.check_skip_depth(skip_depth)?;
-                for _ in 0..size {
-                    self.skip_value_with_depth(child_depth)?;
-                }
-                Ok(())
+                self.skip_values(size, child_depth)
             }
             u => Err(self.invalid_db_error(&format!("unknown data type: {u}"))),
         }
