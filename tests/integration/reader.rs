@@ -399,6 +399,40 @@ fn test_source_that_drops_only_metadata_still_decodes() {
 }
 
 #[test]
+fn test_source_that_shrinks_search_tree_panics_on_lookup() {
+    let bytes = std::fs::read("test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
+    let metadata = Reader::from_source(bytes.as_slice())
+        .unwrap()
+        .metadata()
+        .clone();
+    let tree_size = metadata.node_count as usize * metadata.record_size as usize / 4;
+    let shrunk = Rc::new(Cell::new(false));
+    let reader = Reader::from_source(ShrinkingSource {
+        bytes,
+        shrunk_len: tree_size - 1,
+        shrunk: Rc::clone(&shrunk),
+    })
+    .unwrap();
+
+    shrunk.set(true);
+
+    // Both lookups reach non-terminal prefix-index entries and enter the
+    // search-tree walk, where the upfront bounds check must panic before
+    // any unchecked node read.
+    let v4: IpAddr = "89.160.20.128".parse().unwrap();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reader.lookup(v4);
+    }))
+    .is_err());
+
+    let v6: IpAddr = "2001:218::1".parse().unwrap();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reader.lookup(v6);
+    }))
+    .is_err());
+}
+
+#[test]
 fn test_source_that_shrinks_during_within() {
     for data_bytes in [0, 1, 100] {
         // Skipping empty values decodes each record while iterating.

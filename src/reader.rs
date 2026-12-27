@@ -24,13 +24,15 @@ use crate::within::{IpInt, Within, WithinNode, WithinOptions};
 const DATA_SECTION_SEPARATOR_SIZE: usize = 16;
 const METADATA_START_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 
-const LOOKUP_INDEX_BITS_V4: usize = 8;
+const LOOKUP_INDEX_BITS_V4: usize = 10;
 const LOOKUP_INDEX_BITS_V6: usize = 4;
+const LOOKUP_INDEX_SUB_BITS_V6: usize = 8;
 
 // Lookups shift addresses by these widths, and the IPv6 walk shifts its first
 // 64-bit word by the stored depth.
 const _: () = assert!(LOOKUP_INDEX_BITS_V4 > 0 && LOOKUP_INDEX_BITS_V4 < 32);
 const _: () = assert!(LOOKUP_INDEX_BITS_V6 > 0 && LOOKUP_INDEX_BITS_V6 < 64);
+const _: () = assert!(LOOKUP_INDEX_BITS_V6 + LOOKUP_INDEX_SUB_BITS_V6 < 64);
 
 #[derive(Clone, Copy)]
 #[repr(C, packed)]
@@ -41,12 +43,16 @@ struct IndexEntry {
 
 struct LookupIndex {
     ipv4: Box<[IndexEntry; 1 << LOOKUP_INDEX_BITS_V4]>,
-    ipv6: Box<[IndexEntry; 1 << LOOKUP_INDEX_BITS_V6]>,
+    ipv6: [IndexEntry; 1 << LOOKUP_INDEX_BITS_V6],
+    /// Top nibble (`0..16`) covered by `ipv6_sub`, or `u8::MAX` if unused.
+    ipv6_sub_nibble: u8,
+    ipv6_sub: Option<Box<[IndexEntry; 1 << LOOKUP_INDEX_SUB_BITS_V6]>>,
 }
 
-// The documentation gives these sizes: 1,280 bytes for IPv4 and 80 for IPv6.
-const _: () = assert!(std::mem::size_of::<[IndexEntry; 1 << LOOKUP_INDEX_BITS_V4]>() == 1280);
+// The documentation gives these sizes: 5,120 bytes for IPv4 and up to 1,360 for IPv6.
+const _: () = assert!(std::mem::size_of::<[IndexEntry; 1 << LOOKUP_INDEX_BITS_V4]>() == 5120);
 const _: () = assert!(std::mem::size_of::<[IndexEntry; 1 << LOOKUP_INDEX_BITS_V6]>() == 80);
+const _: () = assert!(std::mem::size_of::<[IndexEntry; 1 << LOOKUP_INDEX_SUB_BITS_V6]>() == 1280);
 
 impl LookupIndex {
     // Every slot starts at the root, which is the same as a direct walk.
@@ -57,7 +63,9 @@ impl LookupIndex {
         };
         Self {
             ipv4: Box::new([root(ipv4_start); 1 << LOOKUP_INDEX_BITS_V4]),
-            ipv6: Box::new([root(0); 1 << LOOKUP_INDEX_BITS_V6]),
+            ipv6: [root(0); 1 << LOOKUP_INDEX_BITS_V6],
+            ipv6_sub_nibble: u8::MAX,
+            ipv6_sub: None,
         }
     }
 }
@@ -69,32 +77,35 @@ impl LookupIndex {
 /// The `mmap` feature also provides `Reader::open_mmap()`.
 ///
 /// The reader holds the source `S` and builds a prefix index when it opens
-/// the database. The index uses 1,280 bytes to skip up to eight tree levels
-/// for IPv4 and 80 bytes to skip up to four for IPv6. Reuse the reader
-/// across lookups. Results and borrowed fields can live as long as the
-/// reader.
+/// the database. The index uses 5,120 bytes to skip up to ten tree levels
+/// for IPv4 and up to 1,360 bytes to skip up to twelve for IPv6. Reuse the
+/// reader across lookups. Results and borrowed fields can live as long as
+/// the reader.
 ///
 /// Opening a database checks the metadata and layout. Call
 /// [`verify()`](Self::verify) to check the tree and the records it references.
 pub struct Reader<S: AsRef<[u8]>> {
     pub(crate) buf: S,
-    /// Database metadata.
-    metadata: Metadata,
-    record_size: u16,
     /// Cached `Metadata::node_count` for `Reader` search-tree traversal.
     /// Use this instead of `metadata.node_count` for traversal invariants.
     node_count: usize,
+    lookup_index: LookupIndex,
+    pub(crate) pointer_base: usize,
+    pub(crate) data_section_len: usize,
+    record_size: u16,
+    is_ipv6: bool,
+    v4_network_kind: NetworkKind,
+    /// Bit depth at which ipv4_start was found (0-96). Used to calculate
+    /// correct prefix lengths for IPv4 lookups in IPv6 databases. Always 0
+    /// for IPv4-only databases.
+    pub(crate) ipv4_start_bit_depth: usize,
     /// Cached bytes per node derived from `Metadata::record_size` for `Reader`.
     /// Use this instead of `metadata.record_size` in lookup hot paths.
     node_byte_size: usize,
     pub(crate) ipv4_start: usize,
-    /// Bit depth at which ipv4_start was found (0-96). Used to calculate
-    /// correct prefix lengths for IPv4 lookups in IPv6 databases.
-    pub(crate) ipv4_start_bit_depth: usize,
-    pub(crate) pointer_base: usize,
-    pub(crate) data_section_len: usize,
     metadata_start: usize,
-    lookup_index: LookupIndex,
+    /// Database metadata.
+    metadata: Metadata,
 }
 
 impl<S: AsRef<[u8]>> std::fmt::Debug for Reader<S> {
@@ -215,9 +226,12 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         validate_search_tree_layout(pointer_base, data_section_end)?;
         let data_section_len = data_section_end - pointer_base;
 
+        let is_ipv6 = metadata.ip_version == 6;
         let mut reader = Reader {
             buf,
             record_size,
+            is_ipv6,
+            v4_network_kind: NetworkKind::V4,
             node_count,
             node_byte_size,
             pointer_base,
@@ -231,6 +245,13 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         let (ipv4_start, ipv4_start_bit_depth) = reader.find_ipv4_start();
         reader.ipv4_start = ipv4_start;
         reader.ipv4_start_bit_depth = ipv4_start_bit_depth;
+        if is_ipv6 {
+            reader.v4_network_kind = if ipv4_start < node_count {
+                NetworkKind::V4InV6Subtree
+            } else {
+                NetworkKind::V6
+            };
+        }
         reader.build_lookup_index();
 
         Ok(reader)
@@ -293,27 +314,22 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         match address {
             IpAddr::V4(v4) => {
                 let (pointer, prefix_len) = self.find_address_in_tree_v4(v4.into());
-
-                // For IPv4 addresses in IPv6 databases, adjust prefix_len to reflect
-                // the actual bit depth in the tree. The ipv4_start_bit_depth tells us
-                // how deep in the IPv6 tree we were when we found the IPv4 subtree.
-                let prefix_len = if self.metadata.ip_version == 6 {
-                    self.ipv4_start_bit_depth + prefix_len
-                } else {
-                    prefix_len
-                };
-
-                self.lookup_result(pointer, prefix_len as u8, address)
+                self.lookup_result(
+                    pointer,
+                    (self.ipv4_start_bit_depth + prefix_len) as u8,
+                    address,
+                    self.v4_network_kind,
+                )
             }
             IpAddr::V6(v6) => {
-                if self.metadata.ip_version == 4 {
+                if !self.is_ipv6 {
                     return Err(MaxMindDbError::invalid_input(
                         "cannot look up IPv6 address in IPv4-only database",
                     ));
                 }
 
                 let (pointer, prefix_len) = self.find_address_in_tree_v6(v6.into());
-                self.lookup_result(pointer, prefix_len as u8, address)
+                self.lookup_result(pointer, prefix_len as u8, address, NetworkKind::V6)
             }
         }
     }
@@ -558,15 +574,8 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
         pointer: usize,
         prefix_len: u8,
         address: IpAddr,
+        network_kind: NetworkKind,
     ) -> Result<LookupResult<'de, S>, MaxMindDbError> {
-        let network_kind = match address {
-            IpAddr::V4(_) if self.metadata.ip_version == 6 && self.has_ipv4_subtree() => {
-                NetworkKind::V4InV6Subtree
-            }
-            IpAddr::V4(_) if self.metadata.ip_version == 6 => NetworkKind::V6,
-            IpAddr::V4(_) => NetworkKind::V4,
-            IpAddr::V6(_) => NetworkKind::V6,
-        };
         if pointer > self.node_count {
             let data_offset = self.resolve_data_pointer(pointer)?;
             Ok(LookupResult::new_found(
@@ -592,12 +601,14 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
 
     #[inline(always)]
     fn find_address_in_tree_v4(&self, ip: u32) -> (usize, usize) {
-        let buf = self.buf.as_ref();
         let node_count = self.node_count;
-
         let entry = self.lookup_index.ipv4[(ip >> (32 - LOOKUP_INDEX_BITS_V4)) as usize];
         let (node, depth) = (entry.node as usize, entry.depth as usize);
+        if node >= node_count {
+            return (node, depth);
+        }
 
+        let buf = self.buf.as_ref();
         match self.record_size {
             24 => find_address_in_tree_v4::<RecordSize24>(buf, node, depth, node_count, ip),
             28 => find_address_in_tree_v4::<RecordSize28>(buf, node, depth, node_count, ip),
@@ -608,12 +619,25 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
 
     #[inline(always)]
     fn find_address_in_tree_v6(&self, ip: u128) -> (usize, usize) {
-        let buf = self.buf.as_ref();
         let node_count = self.node_count;
-
-        let entry = self.lookup_index.ipv6[(ip >> (128 - LOOKUP_INDEX_BITS_V6)) as usize];
+        let nibble = (ip >> (128 - LOOKUP_INDEX_BITS_V6)) as usize;
+        let entry = if nibble == self.lookup_index.ipv6_sub_nibble as usize {
+            let sub_idx = ((ip >> (128 - LOOKUP_INDEX_BITS_V6 - LOOKUP_INDEX_SUB_BITS_V6))
+                & ((1 << LOOKUP_INDEX_SUB_BITS_V6) - 1)) as usize;
+            if let Some(sub) = &self.lookup_index.ipv6_sub {
+                sub[sub_idx]
+            } else {
+                self.lookup_index.ipv6[nibble]
+            }
+        } else {
+            self.lookup_index.ipv6[nibble]
+        };
         let (node, depth) = (entry.node as usize, entry.depth as usize);
+        if node >= node_count {
+            return (node, depth);
+        }
 
+        let buf = self.buf.as_ref();
         match self.record_size {
             24 => find_address_in_tree_v6::<RecordSize24>(buf, node, depth, node_count, ip),
             28 => find_address_in_tree_v6::<RecordSize28>(buf, node, depth, node_count, ip),
@@ -663,6 +687,7 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
             record_size,
             node_count,
             ipv4_start,
+            is_ipv6,
             lookup_index,
             ..
         } = self;
@@ -680,7 +705,33 @@ impl<'de, S: AsRef<[u8]>> Reader<S> {
             *ipv4_start,
             0,
         );
-        fill(tree, *node_count, &mut lookup_index.ipv6[..], 0, 0);
+        if *is_ipv6 {
+            fill(tree, *node_count, &mut lookup_index.ipv6[..], 0, 0);
+            // Global unicast IPv6 traffic sits under `2000::/3` (nibbles 0x2
+            // and 0x3), so prefer those before other non-zero nibbles, falling
+            // back to nibble 0 if it is the only internal branch.
+            let candidate = [2usize, 3, 1]
+                .into_iter()
+                .chain(4..lookup_index.ipv6.len())
+                .chain(std::iter::once(0))
+                .find(|&n| {
+                    let e = lookup_index.ipv6[n];
+                    (e.node as usize) < *node_count
+                });
+            if let Some(nibble) = candidate {
+                let base = lookup_index.ipv6[nibble];
+                let mut sub = Box::new([base; 1 << LOOKUP_INDEX_SUB_BITS_V6]);
+                fill(
+                    tree,
+                    *node_count,
+                    &mut sub[..],
+                    base.node as usize,
+                    base.depth,
+                );
+                lookup_index.ipv6_sub_nibble = nibble as u8;
+                lookup_index.ipv6_sub = Some(sub);
+            }
+        }
     }
 
     #[inline(always)]
@@ -1125,6 +1176,19 @@ fn fill_lookup_index<R: SearchTreeRecord>(
     node: usize,
     depth: u8,
 ) {
+    assert!(node_count <= tree.len() / R::NODE_BYTES);
+    // SAFETY: `node_count <= tree.len() / R::NODE_BYTES` proves `tree` has at
+    // least `node_count * R::NODE_BYTES` readable bytes without overflow.
+    unsafe { fill_lookup_index_unchecked::<R>(tree.as_ptr(), node_count, entries, node, depth) };
+}
+
+unsafe fn fill_lookup_index_unchecked<R: SearchTreeRecord>(
+    tree: *const u8,
+    node_count: usize,
+    entries: &mut [IndexEntry],
+    node: usize,
+    depth: u8,
+) {
     if node >= node_count || entries.len() == 1 {
         // All supported record widths fit in u32. Preserve terminal nodes
         // verbatim, including invalid data pointers, so lookup still
@@ -1136,25 +1200,59 @@ fn fill_lookup_index<R: SearchTreeRecord>(
         return;
     }
     let (left, right) = entries.split_at_mut(entries.len() / 2);
-    let (left_node, right_node) = (R::read_node(tree, node, 0), R::read_node(tree, node, 1));
-    fill_lookup_index::<R>(tree, node_count, left, left_node, depth + 1);
-    fill_lookup_index::<R>(tree, node_count, right, right_node, depth + 1);
+    let left_node = R::read_node_unchecked(tree, node, 0);
+    let right_node = R::read_node_unchecked(tree, node, 1);
+    fill_lookup_index_unchecked::<R>(tree, node_count, left, left_node, depth + 1);
+    fill_lookup_index_unchecked::<R>(tree, node_count, right, right_node, depth + 1);
 }
 
 trait SearchTreeRecord {
-    fn read_node(buf: &[u8], node_number: usize, index: usize) -> usize;
+    const NODE_BYTES: usize;
+    /// Byte offset of the right child's 4-byte window within a node
+    /// (`Self::CHILD_OFFSET + 4 == Self::NODE_BYTES`).
+    const CHILD_OFFSET: usize = Self::NODE_BYTES - 4;
+
+    #[inline(always)]
+    fn read_node(buf: &[u8], node_number: usize, index: usize) -> usize {
+        assert!(index <= 1);
+        let offset = node_number
+            .checked_mul(Self::NODE_BYTES)
+            .and_then(|base| base.checked_add(index * Self::CHILD_OFFSET))
+            .and_then(|off| off.checked_add(4))
+            .expect("search-tree offset overflow");
+        assert!(offset <= buf.len());
+        // SAFETY: `index <= 1` and `buf` has at least
+        // `node_number * Self::NODE_BYTES + index * Self::CHILD_OFFSET + 4`
+        // readable bytes.
+        unsafe { Self::read_node_unchecked(buf.as_ptr(), node_number, index) }
+    }
+
+    /// # Safety
+    /// `index <= 1`, and `tree` must point to at least
+    /// `node_number * Self::NODE_BYTES + index * Self::CHILD_OFFSET + 4`
+    /// readable bytes without address overflow. Because
+    /// `Self::CHILD_OFFSET + 4 == Self::NODE_BYTES`, having
+    /// `node_number < node_count` and `node_count * Self::NODE_BYTES` readable
+    /// bytes always satisfies this.
+    #[inline(always)]
+    unsafe fn read_node_unchecked(tree: *const u8, node_number: usize, index: usize) -> usize {
+        let offset = node_number * Self::NODE_BYTES + index * Self::CHILD_OFFSET;
+        let bytes = tree.add(offset).cast::<[u8; 4]>().read_unaligned();
+        Self::decode_word(u32::from_be_bytes(bytes), index)
+    }
+
+    fn decode_word(word: u32, index: usize) -> usize;
 }
 
 struct RecordSize24;
 
 impl SearchTreeRecord for RecordSize24 {
+    const NODE_BYTES: usize = 6;
+
     #[inline(always)]
-    fn read_node(buf: &[u8], node_number: usize, index: usize) -> usize {
+    fn decode_word(word: u32, index: usize) -> usize {
         // Both four-byte windows stay inside the six-byte node. The left
         // child occupies the high three bytes; the right occupies the low three.
-        let offset = node_number * 6 + index * 2;
-        let bytes: [u8; 4] = buf[offset..offset + 4].try_into().unwrap();
-        let word = u32::from_be_bytes(bytes);
         ((word >> ((1 - index) * 8)) & 0x00FF_FFFF) as usize
     }
 }
@@ -1162,16 +1260,13 @@ impl SearchTreeRecord for RecordSize24 {
 struct RecordSize28;
 
 impl SearchTreeRecord for RecordSize28 {
+    const NODE_BYTES: usize = 7;
+
     #[inline(always)]
-    fn read_node(buf: &[u8], node_number: usize, index: usize) -> usize {
+    fn decode_word(word: u32, index: usize) -> usize {
         // The left window ends at the shared nibble byte; the right starts
         // there. Each child and its shared nibble fit in a single word.
-        let offset = node_number * 7 + index * 3;
-        let bytes: [u8; 4] = buf[offset..offset + 4].try_into().unwrap();
-        let word = u32::from_be_bytes(bytes);
         if index == 0 {
-            // The first three bytes hold bits 23..0, and the shared byte's
-            // high nibble holds bits 27..24. Move that nibble above the bytes.
             ((word >> 8) | ((word << 20) & 0x0F00_0000)) as usize
         } else {
             (word & 0x0FFF_FFFF) as usize
@@ -1182,11 +1277,11 @@ impl SearchTreeRecord for RecordSize28 {
 struct RecordSize32;
 
 impl SearchTreeRecord for RecordSize32 {
+    const NODE_BYTES: usize = 8;
+
     #[inline(always)]
-    fn read_node(buf: &[u8], node_number: usize, index: usize) -> usize {
-        let offset = node_number * 8 + index * 4;
-        let bytes: [u8; 4] = buf[offset..offset + 4].try_into().unwrap();
-        u32::from_be_bytes(bytes) as usize
+    fn decode_word(word: u32, _index: usize) -> usize {
+        word as usize
     }
 }
 
@@ -1200,13 +1295,19 @@ fn find_address_in_tree_v4<R: SearchTreeRecord>(
 ) -> (usize, usize) {
     debug_assert!(start_depth < 32);
     let mut node = start_node;
+    if node >= node_count {
+        return (node, start_depth);
+    }
+    assert!(node_count <= buf.len() / R::NODE_BYTES);
+    let tree = buf.as_ptr();
     let mut bits = ip << start_depth;
     for i in start_depth..32 {
-        if node >= node_count {
-            return (node, i);
-        }
-        node = R::read_node(buf, node, (bits >> 31) as usize);
+        // SAFETY: `node < node_count`, `index <= 1`, and `buf.len() >= node_count * R::NODE_BYTES`.
+        node = unsafe { R::read_node_unchecked(tree, node, (bits >> 31) as usize) };
         bits <<= 1;
+        if node >= node_count {
+            return (node, i + 1);
+        }
     }
     (node, 32)
 }
@@ -1222,15 +1323,30 @@ fn find_address_in_tree_v6<R: SearchTreeRecord>(
     // The first half shifts by start_depth, so it must stay within one word.
     debug_assert!(start_depth < 64);
     let mut node = start_node;
+    if node >= node_count {
+        return (node, start_depth);
+    }
+    assert!(node_count <= buf.len() / R::NODE_BYTES);
+    let tree = buf.as_ptr();
+
     // Walk 64-bit halves rather than shifting a u128 at every node.
-    for (word, base, depth) in [(ip >> 64, 0, start_depth), (ip, 64, 0)] {
-        let mut bits = (word as u64) << depth;
-        for i in depth..64 {
-            if node >= node_count {
-                return (node, base + i);
-            }
-            node = R::read_node(buf, node, (bits >> 63) as usize);
-            bits <<= 1;
+    let mut bits = ((ip >> 64) as u64) << start_depth;
+    for i in start_depth..64 {
+        // SAFETY: `node < node_count`, `index <= 1`, and `buf.len() >= node_count * R::NODE_BYTES`.
+        node = unsafe { R::read_node_unchecked(tree, node, (bits >> 63) as usize) };
+        bits <<= 1;
+        if node >= node_count {
+            return (node, i + 1);
+        }
+    }
+
+    let mut bits = ip as u64;
+    for i in 64..128 {
+        // SAFETY: `node < node_count`, `index <= 1`, and `buf.len() >= node_count * R::NODE_BYTES`.
+        node = unsafe { R::read_node_unchecked(tree, node, (bits >> 63) as usize) };
+        bits <<= 1;
+        if node >= node_count {
+            return (node, i + 1);
         }
     }
     (node, 128)
@@ -1282,10 +1398,10 @@ fn source_shrank_error() -> MaxMindDbError {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_address_in_tree_v6, max_node_visits, try_zeroed, validate_metadata_for_reader,
-        IndexEntry, Reader, RecordOffsets, RecordSize24, RecordSize28, RecordSize32,
-        SearchTreeRecord, SearchTreeWalk, DATA_SECTION_SEPARATOR_SIZE, LOOKUP_INDEX_BITS_V4,
-        LOOKUP_INDEX_BITS_V6,
+        fill_lookup_index, find_address_in_tree_v4, find_address_in_tree_v6, max_node_visits,
+        try_zeroed, validate_metadata_for_reader, IndexEntry, Reader, RecordOffsets, RecordSize24,
+        RecordSize28, RecordSize32, SearchTreeRecord, SearchTreeWalk, DATA_SECTION_SEPARATOR_SIZE,
+        LOOKUP_INDEX_BITS_V4, LOOKUP_INDEX_BITS_V6, LOOKUP_INDEX_SUB_BITS_V6,
     };
     use crate::{MaxMindDbError, PathElement, WithinOptions};
     use ipnetwork::IpNetwork;
@@ -1312,6 +1428,17 @@ mod tests {
             if has_ipv6 {
                 let depth = max_depth(&reader.lookup_index.ipv6[..]);
                 assert_eq!(depth, Some(LOOKUP_INDEX_BITS_V6 as u8), "{family}");
+                let sub = reader
+                    .lookup_index
+                    .ipv6_sub
+                    .as_ref()
+                    .expect("IPv6 database should build second-level index");
+                let sub_depth = max_depth(&sub[..]);
+                assert_eq!(
+                    sub_depth,
+                    Some((LOOKUP_INDEX_BITS_V6 + LOOKUP_INDEX_SUB_BITS_V6) as u8),
+                    "{family}"
+                );
             }
         }
     }
@@ -1456,6 +1583,50 @@ mod tests {
         let node = [0x23, 0x45, 0x67, 0x18, 0x9A, 0xBC, 0xDE];
         assert_eq!(RecordSize28::read_node(&node, 0, 0), 0x0123_4567);
         assert_eq!(RecordSize28::read_node(&node, 0, 1), 0x089A_BCDE);
+        // SAFETY: `node` holds one complete 7-byte node.
+        unsafe {
+            assert_eq!(
+                RecordSize28::read_node_unchecked(node.as_ptr(), 0, 0),
+                0x0123_4567
+            );
+            assert_eq!(
+                RecordSize28::read_node_unchecked(node.as_ptr(), 0, 1),
+                0x089A_BCDE
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_search_tree_panics_before_unchecked_reads() {
+        fn check_truncated<R: SearchTreeRecord>() {
+            let node_count = 4;
+            let short_tree = vec![0u8; node_count * R::NODE_BYTES - 1];
+            let mut entries = [IndexEntry { node: 0, depth: 0 }; 4];
+
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fill_lookup_index::<R>(&short_tree, node_count, &mut entries, 0, 0);
+            }))
+            .is_err());
+
+            assert!(std::panic::catch_unwind(|| {
+                find_address_in_tree_v4::<R>(&short_tree, 0, 0, node_count, 0);
+            })
+            .is_err());
+
+            assert!(std::panic::catch_unwind(|| {
+                find_address_in_tree_v6::<R>(&short_tree, 0, 0, node_count, 0);
+            })
+            .is_err());
+
+            assert!(std::panic::catch_unwind(|| {
+                R::read_node(&short_tree, node_count - 1, 1);
+            })
+            .is_err());
+        }
+
+        check_truncated::<RecordSize24>();
+        check_truncated::<RecordSize28>();
+        check_truncated::<RecordSize32>();
     }
 
     #[test]
@@ -1471,7 +1642,8 @@ mod tests {
             let mask = u32::MAX >> (32 - bits);
             let mut state = 0x4D59_5DF4_D0F3_3173_u64;
             let mut buf = [0u8; 24];
-            for sample in 0..65_536 {
+            let samples = if cfg!(miri) { 64 } else { 65_536 };
+            for sample in 0..samples {
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1_442_695_040_888_963_407);
@@ -1542,7 +1714,7 @@ mod tests {
                         );
                     }
                 }
-                // Exercise every 8-bit and 4-bit index entry, including different suffixes.
+                // Exercise every 10-bit IPv4 and 4/12-bit IPv6 index entry, including different suffixes.
                 for prefix in 0..4096u32 {
                     let v4 = IpAddr::from(std::net::Ipv4Addr::from((prefix << 20) | 0x000a_bcde));
                     let expected = direct.lookup(v4).unwrap();
