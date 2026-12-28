@@ -146,6 +146,7 @@ impl<'a, S: AsRef<[u8]>> LookupResult<'a, S> {
     /// For results from [`Reader::within()`] and [`Reader::networks()`],
     /// networks in the IPv4 subtree appear as IPv4 even if the requested
     /// range was IPv6.
+    #[inline]
     pub fn network(&self) -> Result<IpNetwork, MaxMindDbError> {
         let (ip, prefix) = match (self.source, self.network_kind, self.ip) {
             (_, NetworkKind::V4, IpAddr::V4(v4)) => (IpAddr::V4(v4), self.prefix_len),

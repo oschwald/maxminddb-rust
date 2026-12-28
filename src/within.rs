@@ -97,6 +97,8 @@ pub(crate) struct WithinNode {
 ///
 /// The limit does not bound the time for one call to `next()`. A crafted file
 /// of tens of megabytes can block for a long time before the next result.
+/// Use [`next_with_budget()`](Self::next_with_budget) if the caller must check
+/// for interrupts or yield during that time.
 ///
 /// # Example
 ///
@@ -120,6 +122,38 @@ pub struct Within<'de, S: AsRef<[u8]>> {
     pub(crate) options: WithinOptions,
     /// Internal nodes the iterator can still visit before it reports an error.
     pub(crate) remaining_visits: u64,
+}
+
+/// The outcome of one call to [`Within::next_with_budget()`].
+#[must_use]
+pub enum WithinStep<'de, S: AsRef<[u8]>> {
+    /// The next network.
+    Item(LookupResult<'de, S>),
+    /// The budget ran out before the iterator found the next network. Call
+    /// again to continue from the same position.
+    Paused,
+    /// The iteration ended.
+    Done,
+}
+
+// Implemented by hand for the same reason as on `LookupResult`: deriving them
+// would add bounds on `S`.
+impl<S: AsRef<[u8]>> Clone for WithinStep<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: AsRef<[u8]>> Copy for WithinStep<'_, S> {}
+
+impl<S: AsRef<[u8]>> std::fmt::Debug for WithinStep<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Item(lookup) => f.debug_tuple("Item").field(lookup).finish(),
+            Self::Paused => f.write_str("Paused"),
+            Self::Done => f.write_str("Done"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,99 +204,185 @@ impl IpInt {
 impl<'de, S: AsRef<[u8]>> Iterator for Within<'de, S> {
     type Item = Result<LookupResult<'de, S>, MaxMindDbError>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(current) = self.stack.pop() {
-            let bit_count = current.ip_int.bit_count();
+        self.advance(|| false)
+    }
+}
 
-            // Only internal IPv4 subtrees have aliases. Terminal records can be shared.
-            if !self.options.include_aliased_networks
-                && self.has_ipv4_subtree
-                && self.reader.ipv4_start != 0
-                && current.node == self.reader.ipv4_start
-                && bit_count == 128
-                && !current.ip_int.is_ipv4_in_ipv6()
-            {
-                continue;
-            }
+impl<'de, S: AsRef<[u8]>> Within<'de, S> {
+    /// Like [`next()`](Iterator::next), but pauses when it has used `budget`.
+    ///
+    /// This method is for callers that must check for interrupts or yield
+    /// while the iterator looks for the next network, such as a binding for
+    /// another language. Other callers can use the iterator as usual.
+    ///
+    /// It returns [`WithinStep::Paused`] if the budget ran out before the next
+    /// result. The iterator keeps its position. To continue, call this method
+    /// or `next()` again.
+    ///
+    /// As with `next()`, some errors do not end the iteration, for example an
+    /// invalid record. You can call this method again after an error. It
+    /// returns [`WithinStep::Done`] if the error ended the iteration.
+    ///
+    /// The budget measures work, not time. One unit is about one search tree
+    /// node, and the exact count can change between releases. Each call makes
+    /// progress, and a budget of 0 counts as 1. The limit on all visits of the
+    /// iterator still applies.
+    ///
+    /// Each call gets a new budget, and iteration over a normal database might
+    /// never pause. Check after each result too, not only on a pause. With a
+    /// crafted file, each result can use almost the whole budget.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use maxminddb::{Reader, WithinStep};
+    ///
+    /// # fn check_interrupts() -> Result<(), Box<dyn std::error::Error>> { Ok(()) }
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = Reader::open_readfile("test-data/test-data/GeoIP2-City-Test.mmdb")?;
+    /// let mut networks = reader.networks(Default::default())?;
+    /// loop {
+    ///     match networks.next_with_budget(1_000_000)? {
+    ///         WithinStep::Item(lookup) => println!("{}", lookup.network()?),
+    ///         WithinStep::Paused => {}
+    ///         WithinStep::Done => break,
+    ///     }
+    ///     check_interrupts()?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[inline]
+    pub fn next_with_budget(
+        &mut self,
+        mut budget: u64,
+    ) -> Result<WithinStep<'de, S>, MaxMindDbError> {
+        let mut paused = false;
+        let item = self.advance(|| {
+            budget = budget.saturating_sub(1);
+            paused = budget == 0;
+            paused
+        });
+        match item {
+            Some(result) => result.map(WithinStep::Item),
+            None if paused => Ok(WithinStep::Paused),
+            None => Ok(WithinStep::Done),
+        }
+    }
 
-            match current.node.cmp(&self.node_count) {
-                Ordering::Greater => {
-                    // This is a data node, emit it and we're done (until the following next call)
-                    // Resolve the pointer to a data offset
-                    let data_offset = match self.reader.resolve_data_pointer(current.node) {
-                        Ok(offset) => offset,
-                        Err(e) => return Some(Err(e)),
-                    };
+    /// Walks the tree to the next item. It calls `pause_after_visit` after each
+    /// internal node and returns `None` early if that returns `true`.
+    #[inline]
+    fn advance(
+        &mut self,
+        mut pause_after_visit: impl FnMut() -> bool,
+    ) -> Option<Result<LookupResult<'de, S>, MaxMindDbError>> {
+        while let Some(mut current) = self.stack.pop() {
+            loop {
+                let bit_count = current.ip_int.bit_count();
 
-                    // Check if we should skip empty values
-                    if self.options.skip_empty_values {
-                        match self.is_empty_value_at(data_offset) {
-                            Ok(true) => continue, // Skip empty value
-                            Ok(false) => {}       // Not empty, proceed
-                            Err(e) => return Some(Err(e)),
-                        }
-                    }
-
-                    let network_kind = self.network_kind(&current);
-                    let ip_addr = network_ip_addr(network_kind, current.ip_int);
-
-                    return Some(Ok(LookupResult::new_found(
-                        self.reader,
-                        data_offset,
-                        current.prefix_len as u8,
-                        ip_addr,
-                        LookupSource::Iter,
-                        network_kind,
-                    )));
+                // Only internal IPv4 subtrees have aliases. Terminal records can be shared.
+                if !self.options.include_aliased_networks
+                    && self.has_ipv4_subtree
+                    && self.reader.ipv4_start != 0
+                    && current.node == self.reader.ipv4_start
+                    && bit_count == 128
+                    && !current.ip_int.is_ipv4_in_ipv6()
+                {
+                    break;
                 }
-                Ordering::Equal => {
-                    // Dead end (no data) - include if option is set
-                    if self.options.include_networks_without_data {
+
+                match current.node.cmp(&self.node_count) {
+                    Ordering::Greater => {
+                        // This is a data node, emit it and we're done (until the following next call)
+                        // Resolve the pointer to a data offset
+                        let data_offset = match self.reader.resolve_data_pointer(current.node) {
+                            Ok(offset) => offset,
+                            Err(e) => return Some(Err(e)),
+                        };
+
+                        // Check if we should skip empty values
+                        if self.options.skip_empty_values {
+                            match self.is_empty_value_at(data_offset) {
+                                Ok(true) => break, // Skip empty value
+                                Ok(false) => {}    // Not empty, proceed
+                                Err(e) => return Some(Err(e)),
+                            }
+                        }
+
                         let network_kind = self.network_kind(&current);
                         let ip_addr = network_ip_addr(network_kind, current.ip_int);
-                        return Some(Ok(LookupResult::new_not_found(
+
+                        return Some(Ok(LookupResult::new_found(
                             self.reader,
+                            data_offset,
                             current.prefix_len as u8,
                             ip_addr,
                             LookupSource::Iter,
                             network_kind,
                         )));
                     }
-                    // Otherwise skip (current behavior)
-                }
-                Ordering::Less => {
-                    if current.prefix_len >= bit_count {
-                        // A cyclic tree can repeat this for every remaining
-                        // network, up to 2^128 times, so end the iteration.
-                        self.stack.clear();
-                        return Some(Err(search_tree_too_deep_error()));
+                    Ordering::Equal => {
+                        // Dead end (no data) - include if option is set
+                        if self.options.include_networks_without_data {
+                            let network_kind = self.network_kind(&current);
+                            let ip_addr = network_ip_addr(network_kind, current.ip_int);
+                            return Some(Ok(LookupResult::new_not_found(
+                                self.reader,
+                                current.prefix_len as u8,
+                                ip_addr,
+                                LookupSource::Iter,
+                                network_kind,
+                            )));
+                        }
+                        // Otherwise skip (current behavior)
+                        break;
                     }
-                    // Each visit adds two stack entries, so this also limits
-                    // the leaves and the aliases skipped above.
-                    if self.remaining_visits == 0 {
-                        self.stack.clear();
-                        return Some(Err(too_many_visits_error()));
-                    }
-                    self.remaining_visits -= 1;
-                    // In order traversal of our children
-                    // right/1-bit
-                    let mut right_ip_int = current.ip_int;
+                    Ordering::Less => {
+                        if current.prefix_len >= bit_count {
+                            // A cyclic tree can repeat this for every remaining
+                            // network, up to 2^128 times, so end the iteration.
+                            self.stack.clear();
+                            return Some(Err(search_tree_too_deep_error()));
+                        }
+                        // Each visit adds two nodes to walk, so this also limits
+                        // the leaves and the aliases skipped above.
+                        if self.remaining_visits == 0 {
+                            self.stack.clear();
+                            return Some(Err(too_many_visits_error()));
+                        }
+                        self.remaining_visits -= 1;
 
-                    if current.prefix_len < bit_count {
+                        // Visit the children in order: save the right one
+                        // (1-bit) and continue with the left one (0-bit).
+                        let right = self.reader.read_node(current.node, 1);
+                        let left = self.reader.read_node(current.node, 0);
+                        let mut right_ip_int = current.ip_int;
                         right_ip_int.set_bit(current.prefix_len);
-                    }
+                        let prefix_len = current.prefix_len + 1;
+                        self.stack.push(WithinNode {
+                            node: right,
+                            ip_int: right_ip_int,
+                            prefix_len,
+                        });
+                        current.node = left;
+                        current.prefix_len = prefix_len;
 
-                    self.push_child(current.node, 1, right_ip_int, current.prefix_len + 1);
-                    // left/0-bit
-                    self.push_child(current.node, 0, current.ip_int, current.prefix_len + 1);
+                        // With the left child, the stack holds the whole
+                        // position, so the next call continues here.
+                        if pause_after_visit() {
+                            self.stack.push(current);
+                            return None;
+                        }
+                    }
                 }
             }
         }
         None
     }
-}
 
-impl<'de, S: AsRef<[u8]>> Within<'de, S> {
     #[inline(always)]
     fn network_kind(&self, node: &WithinNode) -> NetworkKind {
         match node.ip_int {
@@ -279,21 +399,6 @@ impl<'de, S: AsRef<[u8]>> Within<'de, S> {
             }
             IpInt::V6(_) => NetworkKind::V6,
         }
-    }
-
-    fn push_child(
-        &mut self,
-        parent_node: usize,
-        direction: usize,
-        ip_int: IpInt,
-        prefix_len: usize,
-    ) {
-        let node = self.reader.read_node(parent_node, direction);
-        self.stack.push(WithinNode {
-            node,
-            ip_int,
-            prefix_len,
-        });
     }
 
     /// Check if the value at the given data offset is an empty map or array.
