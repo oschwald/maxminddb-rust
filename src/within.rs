@@ -204,6 +204,7 @@ impl IpInt {
 impl<'de, S: AsRef<[u8]>> Iterator for Within<'de, S> {
     type Item = Result<LookupResult<'de, S>, MaxMindDbError>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.advance(|| false)
     }
@@ -253,6 +254,7 @@ impl<'de, S: AsRef<[u8]>> Within<'de, S> {
     /// # Ok(())
     /// # }
     /// ```
+    #[inline]
     pub fn next_with_budget(
         &mut self,
         mut budget: u64,
@@ -272,6 +274,7 @@ impl<'de, S: AsRef<[u8]>> Within<'de, S> {
 
     /// Walks the tree to the next item. It calls `pause_after_visit` after each
     /// internal node and returns `None` early if that returns `true`.
+    #[inline]
     fn advance(
         &mut self,
         mut pause_after_visit: impl FnMut() -> bool,

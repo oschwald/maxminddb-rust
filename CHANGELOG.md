@@ -16,6 +16,10 @@
   `WithinStep::Paused` after a given amount of work and keeps its position.
   Callers such as language bindings can use it to check for interrupts during
   a long iteration step.
+- `networks()` and `within()` iterate faster. In a default release build on one
+  Intel CPU, a pass over GeoLite2 City took 29% less time than in 0.34.1 when
+  counting networks, about half the time when calling `network()` on each
+  result, and 24% less time when decoding only the country code.
 
 ## 0.34.1 - 2026-12-22
 
