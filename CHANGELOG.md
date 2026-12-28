@@ -1,6 +1,6 @@
 # Change Log
 
-## Unreleased
+## 0.35.0 - 2026-12-28
 
 - The reader looks up IPv4 and IPv6 addresses faster via wider prefix tables
   (up to 6,480 bytes per reader) and tighter search-tree traversal.
