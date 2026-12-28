@@ -276,95 +276,103 @@ impl<'de, S: AsRef<[u8]>> Within<'de, S> {
         &mut self,
         mut pause_after_visit: impl FnMut() -> bool,
     ) -> Option<Result<LookupResult<'de, S>, MaxMindDbError>> {
-        while let Some(current) = self.stack.pop() {
-            let bit_count = current.ip_int.bit_count();
+        while let Some(mut current) = self.stack.pop() {
+            loop {
+                let bit_count = current.ip_int.bit_count();
 
-            // Only internal IPv4 subtrees have aliases. Terminal records can be shared.
-            if !self.options.include_aliased_networks
-                && self.has_ipv4_subtree
-                && self.reader.ipv4_start != 0
-                && current.node == self.reader.ipv4_start
-                && bit_count == 128
-                && !current.ip_int.is_ipv4_in_ipv6()
-            {
-                continue;
-            }
-
-            match current.node.cmp(&self.node_count) {
-                Ordering::Greater => {
-                    // This is a data node, emit it and we're done (until the following next call)
-                    // Resolve the pointer to a data offset
-                    let data_offset = match self.reader.resolve_data_pointer(current.node) {
-                        Ok(offset) => offset,
-                        Err(e) => return Some(Err(e)),
-                    };
-
-                    // Check if we should skip empty values
-                    if self.options.skip_empty_values {
-                        match self.is_empty_value_at(data_offset) {
-                            Ok(true) => continue, // Skip empty value
-                            Ok(false) => {}       // Not empty, proceed
-                            Err(e) => return Some(Err(e)),
-                        }
-                    }
-
-                    let network_kind = self.network_kind(&current);
-                    let ip_addr = network_ip_addr(network_kind, current.ip_int);
-
-                    return Some(Ok(LookupResult::new_found(
-                        self.reader,
-                        data_offset,
-                        current.prefix_len as u8,
-                        ip_addr,
-                        LookupSource::Iter,
-                        network_kind,
-                    )));
+                // Only internal IPv4 subtrees have aliases. Terminal records can be shared.
+                if !self.options.include_aliased_networks
+                    && self.has_ipv4_subtree
+                    && self.reader.ipv4_start != 0
+                    && current.node == self.reader.ipv4_start
+                    && bit_count == 128
+                    && !current.ip_int.is_ipv4_in_ipv6()
+                {
+                    break;
                 }
-                Ordering::Equal => {
-                    // Dead end (no data) - include if option is set
-                    if self.options.include_networks_without_data {
+
+                match current.node.cmp(&self.node_count) {
+                    Ordering::Greater => {
+                        // This is a data node, emit it and we're done (until the following next call)
+                        // Resolve the pointer to a data offset
+                        let data_offset = match self.reader.resolve_data_pointer(current.node) {
+                            Ok(offset) => offset,
+                            Err(e) => return Some(Err(e)),
+                        };
+
+                        // Check if we should skip empty values
+                        if self.options.skip_empty_values {
+                            match self.is_empty_value_at(data_offset) {
+                                Ok(true) => break, // Skip empty value
+                                Ok(false) => {}    // Not empty, proceed
+                                Err(e) => return Some(Err(e)),
+                            }
+                        }
+
                         let network_kind = self.network_kind(&current);
                         let ip_addr = network_ip_addr(network_kind, current.ip_int);
-                        return Some(Ok(LookupResult::new_not_found(
+
+                        return Some(Ok(LookupResult::new_found(
                             self.reader,
+                            data_offset,
                             current.prefix_len as u8,
                             ip_addr,
                             LookupSource::Iter,
                             network_kind,
                         )));
                     }
-                    // Otherwise skip (current behavior)
-                }
-                Ordering::Less => {
-                    if current.prefix_len >= bit_count {
-                        // A cyclic tree can repeat this for every remaining
-                        // network, up to 2^128 times, so end the iteration.
-                        self.stack.clear();
-                        return Some(Err(search_tree_too_deep_error()));
+                    Ordering::Equal => {
+                        // Dead end (no data) - include if option is set
+                        if self.options.include_networks_without_data {
+                            let network_kind = self.network_kind(&current);
+                            let ip_addr = network_ip_addr(network_kind, current.ip_int);
+                            return Some(Ok(LookupResult::new_not_found(
+                                self.reader,
+                                current.prefix_len as u8,
+                                ip_addr,
+                                LookupSource::Iter,
+                                network_kind,
+                            )));
+                        }
+                        // Otherwise skip (current behavior)
+                        break;
                     }
-                    // Each visit adds two stack entries, so this also limits
-                    // the leaves and the aliases skipped above.
-                    if self.remaining_visits == 0 {
-                        self.stack.clear();
-                        return Some(Err(too_many_visits_error()));
-                    }
-                    self.remaining_visits -= 1;
-                    // In order traversal of our children
-                    // right/1-bit
-                    let mut right_ip_int = current.ip_int;
+                    Ordering::Less => {
+                        if current.prefix_len >= bit_count {
+                            // A cyclic tree can repeat this for every remaining
+                            // network, up to 2^128 times, so end the iteration.
+                            self.stack.clear();
+                            return Some(Err(search_tree_too_deep_error()));
+                        }
+                        // Each visit adds two nodes to walk, so this also limits
+                        // the leaves and the aliases skipped above.
+                        if self.remaining_visits == 0 {
+                            self.stack.clear();
+                            return Some(Err(too_many_visits_error()));
+                        }
+                        self.remaining_visits -= 1;
 
-                    if current.prefix_len < bit_count {
+                        // Visit the children in order: save the right one
+                        // (1-bit) and continue with the left one (0-bit).
+                        let right = self.reader.read_node(current.node, 1);
+                        let left = self.reader.read_node(current.node, 0);
+                        let mut right_ip_int = current.ip_int;
                         right_ip_int.set_bit(current.prefix_len);
-                    }
+                        let prefix_len = current.prefix_len + 1;
+                        self.stack.push(WithinNode {
+                            node: right,
+                            ip_int: right_ip_int,
+                            prefix_len,
+                        });
+                        current.node = left;
+                        current.prefix_len = prefix_len;
 
-                    self.push_child(current.node, 1, right_ip_int, current.prefix_len + 1);
-                    // left/0-bit
-                    self.push_child(current.node, 0, current.ip_int, current.prefix_len + 1);
-
-                    // The stack holds the whole position, so the next call
-                    // continues here.
-                    if pause_after_visit() {
-                        return None;
+                        // With the left child, the stack holds the whole
+                        // position, so the next call continues here.
+                        if pause_after_visit() {
+                            self.stack.push(current);
+                            return None;
+                        }
                     }
                 }
             }
@@ -388,21 +396,6 @@ impl<'de, S: AsRef<[u8]>> Within<'de, S> {
             }
             IpInt::V6(_) => NetworkKind::V6,
         }
-    }
-
-    fn push_child(
-        &mut self,
-        parent_node: usize,
-        direction: usize,
-        ip_int: IpInt,
-        prefix_len: usize,
-    ) {
-        let node = self.reader.read_node(parent_node, direction);
-        self.stack.push(WithinNode {
-            node,
-            ip_int,
-            prefix_len,
-        });
     }
 
     /// Check if the value at the given data offset is an empty map or array.
