@@ -15,7 +15,7 @@ Add `maxminddb` to your `Cargo.toml`. The minimum supported Rust version is 1.77
 
 ```toml
 [dependencies]
-maxminddb = "0.34"
+maxminddb = "0.35"
 ```
 
 Open the database once and reuse the reader for each lookup. This example
@@ -99,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```toml
 [dependencies]
-maxminddb = { version = "0.34", features = ["mmap"] }
+maxminddb = { version = "0.35", features = ["mmap"] }
 ```
 
 Opening a database checks its metadata and layout. To check the search tree
