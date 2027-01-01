@@ -5,14 +5,12 @@ use std::io;
 
 use ipnetwork::IpNetworkError;
 use serde::de;
-use thiserror::Error;
 
 /// Error returned by MaxMind DB operations.
-#[derive(Error, Debug)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum MaxMindDbError {
     /// The database file is invalid or corrupted.
-    #[error("{}", format_invalid_database(.message, .offset))]
     InvalidDatabase {
         /// Description of what is invalid.
         message: String,
@@ -22,23 +20,13 @@ pub enum MaxMindDbError {
     },
 
     /// An I/O error occurred while reading the database.
-    #[error("i/o error: {0}")]
-    Io(
-        #[from]
-        #[source]
-        io::Error,
-    ),
+    Io(io::Error),
 
     /// Memory mapping failed.
     #[cfg(feature = "mmap")]
-    #[error("memory map error: {0}")]
-    Mmap(#[source] io::Error),
+    Mmap(io::Error),
 
     /// Error decoding data from the database.
-    #[error(
-        "{}",
-        format_contextual_error("decoding error", .message, .offset, .path.as_deref())
-    )]
     Decoding {
         /// Description of the decoding error.
         message: String,
@@ -58,10 +46,6 @@ pub enum MaxMindDbError {
     /// [`crate::Within`].
     /// If a Serde visitor rejects a value because of its own limit,
     /// the reader returns [`MaxMindDbError::Decoding`].
-    #[error(
-        "{}",
-        format_contextual_error("resource limit exceeded", .message, .offset, .path.as_deref())
-    )]
     ResourceLimit {
         /// Description of the limit that was exceeded.
         message: String,
@@ -73,19 +57,72 @@ pub enum MaxMindDbError {
     },
 
     /// The provided network/CIDR is invalid.
-    #[error("invalid network: {0}")]
-    InvalidNetwork(
-        #[from]
-        #[source]
-        IpNetworkError,
-    ),
+    InvalidNetwork(IpNetworkError),
 
     /// The provided input is invalid for this operation.
-    #[error("invalid input: {message}")]
     InvalidInput {
         /// Description of what is invalid about the input.
         message: String,
     },
+}
+
+impl Display for MaxMindDbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDatabase { message, offset } => {
+                f.write_str(&format_invalid_database(message, offset))
+            }
+            Self::Io(error) => write!(f, "i/o error: {error}"),
+            #[cfg(feature = "mmap")]
+            Self::Mmap(error) => write!(f, "memory map error: {error}"),
+            Self::Decoding {
+                message,
+                offset,
+                path,
+            } => f.write_str(&format_contextual_error(
+                "decoding error",
+                message,
+                offset,
+                path.as_deref(),
+            )),
+            Self::ResourceLimit {
+                message,
+                offset,
+                path,
+            } => f.write_str(&format_contextual_error(
+                "resource limit exceeded",
+                message,
+                offset,
+                path.as_deref(),
+            )),
+            Self::InvalidNetwork(error) => write!(f, "invalid network: {error}"),
+            Self::InvalidInput { message } => write!(f, "invalid input: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for MaxMindDbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            #[cfg(feature = "mmap")]
+            Self::Mmap(error) => Some(error),
+            Self::InvalidNetwork(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for MaxMindDbError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<IpNetworkError> for MaxMindDbError {
+    fn from(error: IpNetworkError) -> Self {
+        Self::InvalidNetwork(error)
+    }
 }
 
 fn format_invalid_database(message: &str, offset: &Option<usize>) -> String {
@@ -212,6 +249,51 @@ impl de::Error for Box<MaxMindDbError> {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn error_sources() {
+        use std::error::Error as _;
+
+        let err = MaxMindDbError::from(Error::new(ErrorKind::NotFound, "missing file"));
+        assert_eq!(
+            err.source()
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            ErrorKind::NotFound
+        );
+
+        let err = MaxMindDbError::from(IpNetworkError::InvalidPrefix);
+        assert!(matches!(
+            err.source().unwrap().downcast_ref::<IpNetworkError>(),
+            Some(IpNetworkError::InvalidPrefix)
+        ));
+
+        #[cfg(feature = "mmap")]
+        {
+            let err = MaxMindDbError::Mmap(Error::new(ErrorKind::PermissionDenied, "mmap"));
+            assert_eq!(
+                err.source()
+                    .unwrap()
+                    .downcast_ref::<io::Error>()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+
+        assert!(MaxMindDbError::invalid_database("bad data")
+            .source()
+            .is_none());
+        assert!(MaxMindDbError::decoding("bad data").source().is_none());
+        assert!(MaxMindDbError::resource_limit_at("limit", 0)
+            .source()
+            .is_none());
+        assert!(MaxMindDbError::invalid_input("bad input")
+            .source()
+            .is_none());
+    }
 
     #[test]
     fn test_error_display() {

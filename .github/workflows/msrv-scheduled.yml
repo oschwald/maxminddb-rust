@@ -1,0 +1,41 @@
+name: Scheduled MSRV
+
+on:
+  schedule:
+    # A new dependency release can break MSRV without a repository change.
+    - cron: "23 12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  msrv:
+    name: Check fresh downstream builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check fresh downstream builds at the declared MSRV
+        run: bash dev-bin/check-msrv.sh
+
+  published-msrv:
+    name: Check latest published crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Read the latest GitHub release manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          git show "refs/tags/$tag:Cargo.toml" > "$RUNNER_TEMP/released-Cargo.toml"
+
+      - name: Check the exact published crate at its declared MSRV
+        run: bash dev-bin/check-msrv.sh --published "$RUNNER_TEMP/released-Cargo.toml"
