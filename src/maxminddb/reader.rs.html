@@ -164,8 +164,8 @@
 <a href=#164 id=164 data-nosnippet>164</a>    ///     "test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
 <a href=#165 id=165 data-nosnippet>165</a>    /// ```
 <a href=#166 id=166 data-nosnippet>166</a>    </span><span class="kw">pub fn </span>open_readfile&lt;P: AsRef&lt;Path&gt;&gt;(database: P) -&gt; <span class="prelude-ty">Result</span>&lt;Reader&lt;Vec&lt;u8&gt;&gt;, MaxMindDbError&gt; {
-<a href=#167 id=167 data-nosnippet>167</a>        <span class="kw">let </span>buf: Vec&lt;u8&gt; = fs::read(<span class="kw-2">&amp;</span>database)<span class="question-mark">?</span>; <span class="comment">// IO error converted via #[from]
-<a href=#168 id=168 data-nosnippet>168</a>        </span>Reader::from_source(buf)
+<a href=#167 id=167 data-nosnippet>167</a>        <span class="kw">let </span>buf: Vec&lt;u8&gt; = fs::read(<span class="kw-2">&amp;</span>database)<span class="question-mark">?</span>;
+<a href=#168 id=168 data-nosnippet>168</a>        Reader::from_source(buf)
 <a href=#169 id=169 data-nosnippet>169</a>    }
 <a href=#170 id=170 data-nosnippet>170</a>}
 <a href=#171 id=171 data-nosnippet>171</a>
