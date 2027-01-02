@@ -1,5 +1,10 @@
 # Change Log
 
+## Unreleased
+
+- Fix fresh builds on Rust 1.77 by removing the dependency on `thiserror`,
+  whose latest release requires Rust 1.81.
+
 ## 0.35.0 - 2026-12-28
 
 - The reader looks up IPv4 and IPv6 addresses faster via wider prefix tables
