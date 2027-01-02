@@ -70,6 +70,9 @@ echo "Running tests..."
 cargo test
 cargo test --all-features
 
+echo "Checking fresh downstream builds at the declared MSRV..."
+bash "$release_script_dir/check-msrv.sh"
+
 echo $'\nDiff:'
 git diff
 

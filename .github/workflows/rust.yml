@@ -120,17 +120,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Keep in sync with rust-version in Cargo.toml.
-      - name: Install 1.77 toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.77"
-
-      - name: Check library
-        run: cargo check --lib
-
-      - name: Check library with all features
-        run: cargo check --lib --all-features
+      - name: Check fresh downstream builds at the declared MSRV
+        run: bash dev-bin/check-msrv.sh
 
   feature-test:
     name: Feature Tests

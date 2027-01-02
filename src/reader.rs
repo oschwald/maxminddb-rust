@@ -164,7 +164,7 @@ impl Reader<Vec<u8>> {
     ///     "test-data/test-data/GeoIP2-City-Test.mmdb").unwrap();
     /// ```
     pub fn open_readfile<P: AsRef<Path>>(database: P) -> Result<Reader<Vec<u8>>, MaxMindDbError> {
-        let buf: Vec<u8> = fs::read(&database)?; // IO error converted via #[from]
+        let buf: Vec<u8> = fs::read(&database)?;
         Reader::from_source(buf)
     }
 }

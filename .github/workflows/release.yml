@@ -39,6 +39,9 @@ jobs:
       - name: Run tests with all features
         run: cargo test --all-features
 
+      - name: Check fresh downstream builds at the declared MSRV
+        run: bash dev-bin/check-msrv.sh
+
   publish:
     name: Publish
     needs: verify
