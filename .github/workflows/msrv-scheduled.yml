@@ -28,14 +28,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
 
-      - name: Read the latest GitHub release manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Read the latest stable crates.io release manifest
+        shell: bash
         run: |
-          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          git show "refs/tags/$tag:Cargo.toml" > "$RUNNER_TEMP/released-Cargo.toml"
+          version=$(curl --fail --silent --show-error --retry 3 \
+            --user-agent "maxminddb-msrv-check ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY)" \
+            https://crates.io/api/v1/crates/maxminddb |
+            jq -er '[.versions[] | select(.yanked == false and
+              (.num | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")))] |
+              max_by(.num | split(".") | map(tonumber)) | .num')
+          echo "Checking published maxminddb $version"
+          curl --fail --silent --show-error --location --retry 3 \
+            --user-agent "maxminddb-msrv-check ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY)" \
+            "https://crates.io/api/v1/crates/maxminddb/$version/download" |
+            tar -xzO "maxminddb-$version/Cargo.toml" > "$RUNNER_TEMP/released-Cargo.toml"
 
       - name: Check the exact published crate at its declared MSRV
         run: bash dev-bin/check-msrv.sh --published "$RUNNER_TEMP/released-Cargo.toml"

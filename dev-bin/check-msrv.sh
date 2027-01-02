@@ -16,6 +16,11 @@ elif [[ $# -ne 0 ]]; then
     exit 2
 fi
 
+if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
+    echo "Python 3.11+ is required; install and activate the tools from mise.toml." >&2
+    exit 1
+fi
+
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
